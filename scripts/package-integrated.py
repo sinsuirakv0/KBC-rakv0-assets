@@ -1,55 +1,139 @@
+﻿import argparse
 import hashlib
 import json
 import pathlib
-import sys
 import zipfile
+
+
+STORED_EXTENSIONS = {".ogg", ".caf", ".mp3", ".png", ".jpg", ".pack", ".list"}
 
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-root, output = map(pathlib.Path, sys.argv[1:3])
-revision, repository, tag = sys.argv[3:6]
-current = read_json(root / "metadata/jp/current.json")
-integrated = read_json(root / "metadata/jp/integrated.json")
-if integrated["header"]["buildId"] != current["buildId"] or integrated["header"]["datasetId"] != current["datasetId"]:
-    raise ValueError("Integrated/current mismatch")
-base = (root / "jp/Integrated-data").resolve()
-actual = sorted(path.relative_to(base).as_posix() for path in base.rglob("*") if path.is_file())
-if actual != sorted(integrated["files"]):
-    raise ValueError("Integrated files differ from manifest")
-output.mkdir(parents=True, exist_ok=True)
-groups = {}
-for name, entry in sorted(integrated["files"].items()):
-    path = base / name
-    if path.is_symlink() or not path.resolve().is_relative_to(base):
-        raise ValueError("Unsafe integrated path")
+def file_hash(path):
     with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if path.stat().st_size != entry["size"] or digest != entry["sha256"]:
-        raise ValueError(f"Corrupt integrated file: {name}")
-    groups.setdefault(name.split("/")[0], []).append(name)
-archives = {}
-for group, names in groups.items():
-    archive_path = output / f"{group}.zip"
-    with zipfile.ZipFile(archive_path, "w", allowZip64=True) as archive:
-        for name in names:
-            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-            info.external_attr = 0o100644 << 16
-            info.compress_type = zipfile.ZIP_STORED if pathlib.PurePosixPath(name).suffix.lower() in {".ogg", ".caf", ".mp3", ".png", ".jpg", ".pack", ".list"} else zipfile.ZIP_DEFLATED
-            with (base / name).open("rb") as source, archive.open(info, "w", force_zip64=True) as target:
-                while chunk := source.read(1024 * 1024):
-                    target.write(chunk)
-    with zipfile.ZipFile(archive_path) as archive:
-        if archive.namelist() != names or archive.testzip() is not None:
-            raise ValueError("ZIP validation failed")
-    size = archive_path.stat().st_size
-    if size >= 1_900_000_000:
-        raise ValueError("Release asset exceeds size limit")
-    with archive_path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    archives[group] = {"file": archive_path.name, "size": size, "sha256": digest, "fileCount": len(names), "uncompressedSize": sum(integrated["files"][name]["size"] for name in names), "url": f"https://github.com/{repository}/releases/download/{tag}/{archive_path.name}"}
-manifest = {"schemaVersion": 1, "header": integrated["header"], "revision": revision, "repository": repository, "tag": tag, "archives": archives}
-(output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=True) + "\n", encoding="utf-8")
-print(json.dumps({"versionCode": current["versionCode"], "archives": len(archives), "files": len(actual), "musicFiles": len(groups.get("music", []))}))
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify_files(root, entries):
+    actual = sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+    if actual != sorted(entries):
+        raise ValueError("Integrated files differ from manifest")
+    for name in actual:
+        path = root / name
+        if path.is_symlink() or not path.resolve().is_relative_to(root):
+            raise ValueError(f"Unsafe integrated path: {name}")
+        entry = entries[name]
+        if path.stat().st_size != entry["size"] or file_hash(path) != entry["sha256"]:
+            raise ValueError(f"Corrupt integrated file: {name}")
+    return actual
+
+
+def package_folders(root, output, names, entries, release_url, prefix=""):
+    groups = {}
+    for name in names:
+        groups.setdefault(name.split("/", 1)[0], []).append(name)
+
+    archives = {}
+    for group, group_names in groups.items():
+        archive_path = output / f"{prefix}{group}.zip"
+        with zipfile.ZipFile(archive_path, "w", allowZip64=True) as archive:
+            for name in group_names:
+                info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                info.external_attr = 0o100644 << 16
+                suffix = pathlib.PurePosixPath(name).suffix.lower()
+                info.compress_type = zipfile.ZIP_STORED if suffix in STORED_EXTENSIONS else zipfile.ZIP_DEFLATED
+                with (root / name).open("rb") as source, archive.open(info, "w", force_zip64=True) as target:
+                    while chunk := source.read(1024 * 1024):
+                        target.write(chunk)
+        with zipfile.ZipFile(archive_path) as archive:
+            if archive.namelist() != group_names or archive.testzip() is not None:
+                raise ValueError(f"ZIP validation failed: {archive_path.name}")
+        size = archive_path.stat().st_size
+        if size >= 1_900_000_000:
+            raise ValueError(f"Release asset exceeds size limit: {archive_path.name}")
+        archives[group] = {
+            "file": archive_path.name,
+            "size": size,
+            "sha256": file_hash(archive_path),
+            "fileCount": len(group_names),
+            "uncompressedSize": sum(entries[name]["size"] for name in group_names),
+            "url": f"{release_url}/{archive_path.name}",
+        }
+    return archives
+
+
+def build_delta(root, output, integrated, release_url, base_release, base_inventory):
+    if base_release["header"] != base_inventory["header"]:
+        raise ValueError("Delta base does not match published release")
+    if base_release["header"]["buildId"] == integrated["header"]["buildId"]:
+        raise ValueError("Delta requires a different base build")
+
+    previous = base_inventory["files"]
+    current = integrated["files"]
+    # 出典だけが変わったファイルは、配布するバイト列が同じなら除外する。
+    added = current.keys() - previous.keys()
+    changed = {
+        name for name in current.keys() & previous.keys()
+        if any(current[name][key] != previous[name][key] for key in ("size", "sha256"))
+    }
+    return {
+        "base": base_release,
+        "archives": package_folders(root, output, sorted(added | changed), current, release_url, "delta-"),
+        "removedPaths": sorted(previous.keys() - current.keys()),
+        "addedCount": len(added),
+        "changedCount": len(changed),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("root", type=pathlib.Path)
+    parser.add_argument("output", type=pathlib.Path)
+    parser.add_argument("revision")
+    parser.add_argument("repository")
+    parser.add_argument("tag")
+    parser.add_argument("--base", type=pathlib.Path, nargs=2, metavar=("RELEASE", "INVENTORY"))
+    args = parser.parse_args()
+
+    current = read_json(args.root / "metadata/jp/current.json")
+    integrated = read_json(args.root / "metadata/jp/integrated.json")
+    if any(integrated["header"][key] != current[key] for key in ("buildId", "datasetId", "versionCode")):
+        raise ValueError("Integrated/current mismatch")
+
+    root = (args.root / "jp/Integrated-data").resolve()
+    entries = integrated["files"]
+    names = verify_files(root, entries)
+    args.output.mkdir(parents=True, exist_ok=True)
+    release_url = f"https://github.com/{args.repository}/releases/download/{args.tag}"
+    archives = package_folders(root, args.output, names, entries, release_url)
+    delta = None
+    if args.base:
+        base_release, base_inventory = map(read_json, args.base)
+        delta = build_delta(root, args.output, integrated, release_url, base_release, base_inventory)
+    manifest = {
+        "schemaVersion": 1,
+        "header": integrated["header"],
+        "revision": args.revision,
+        "repository": args.repository,
+        "tag": args.tag,
+        "archives": archives,
+        "delta": delta,
+    }
+    (args.output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=True) + "\n", encoding="utf-8")
+    print(json.dumps({
+        "versionCode": current["versionCode"],
+        "files": len(names),
+        "archives": len(archives),
+        "musicFiles": archives.get("music", {}).get("fileCount", 0),
+        "deltaArchives": len(delta["archives"]) if delta else 0,
+        "added": delta["addedCount"] if delta else 0,
+        "changed": delta["changedCount"] if delta else 0,
+        "removed": len(delta["removedPaths"]) if delta else 0,
+    }))
+
+
+if __name__ == "__main__":
+    main()

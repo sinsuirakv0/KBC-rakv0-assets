@@ -37,14 +37,23 @@ manifest.jsonのheaderにversionCode/versionName/datasetId/buildId、revisionに
 
 アプリはmanifest.jsonを一度取得し、その中の版固定URLで必要なZIPだけを取得する。size/SHA256を確認し、一時領域へ展開してから利用中データを切り替える。複数ZIPを取得するときは同じmanifestを使い、個別にlatestを解決し直さない。
 
+### フォルダ別の差分ZIP
+
+同じReleaseに `Data.zip` などのフルZIPと `delta-Data.zip` などの差分ZIPを置く。差分ZIPの中身はフルZIPと同じく `Data/` からのパス。前回の公開版から追加されたファイルと、同じパスで内容が変わったファイルを含む。追加・変更がないフォルダの差分ZIPは省略する。
+
+`manifest.json` の `archives` はフルZIP、`delta.archives` は差分ZIP。`delta.base` は比較元のReleaseタグ、Gitコミット、ヘッダーを示す。更新先のbuildIdはmanifest直下の `header.buildId` にある。削除パスは `delta.removedPaths` にまとめる。比較元の公開版がない場合は `delta` が `null` になる。
+
+アプリは取得済みのフォルダのbuildIdが `delta.base.header.buildId` と一致する場合に差分を使える。すべての差分ZIPのsizeとSHA256を検証し、一時領域で該当する `removedPaths` を取り除いてから、フォルダを保持したまま差分ZIPを展開して切り替える。比較元と一致しないフォルダは `archives` のフルZIPで置換する。
+
 ## GitHub Actions
 
 1. battlecats-apkの通常Publish: 取得・署名・復号・旧フォルダ移行・索引生成・再生成一致・障害境界検証。
 2. 同じジョブでIntegrated-dataの生成と全件検証、元APK Release保全、raw/補完/索引/metadata/Integrated-dataを1コミットでpush。
-3. このrepoのpublish-integrated.ymlがpushを受け、scripts/package-integrated.pyで各フォルダを個別ZIP化する。原本hash、ZIP内容とCRCを検証する。
-4. draft Releaseへ全ZIPとmanifestをuploadし、GitHub上のsize/digestも確認。全て揃った後だけReleaseを公開してlatestを切り替える。
+3. `publish-integrated.yml` はmainへのpushを受け、配布済みbuildIdを確認する。データ更新がある場合は公開済みmanifestの固定コミットから比較用の `metadata/jp/integrated.json` を取得する。大規模な差分でも起動できるように、GitHubのパスフィルターは使わずジョブ内で判定する。
+4. `scripts/package-integrated.py` の `verify_files()` が原本を検証し、`build_delta()` が旧版・現行版のパスとsize/SHA256で追加・変更・削除を判定する。`package_folders()` がフル・差分の両方を同じパス規則でZIP化して内容とCRCを検証する。
+5. draft Releaseへ全ZIPとmanifestをuploadし、GitHub上のsize/digestも確認。全て揃った後だけReleaseを公開してlatestを切り替える。
 
-同じ版の再実行でも新しい配布Releaseを作り、既存配布を壊さずlatestを切り替える。tagの末尾はActions実行番号で、利用側が固定する必要はない。生成失敗時は前のReleaseを維持する。upload失敗のdraftは公開されない。より新しいcurrentが先に公開された場合は古い候補をlatestへ昇格しない。
+公開済みと同じbuildIdのpushでは配布を省略する。手動で同じbuildIdを再配布する場合は同じ比較元を使う。手動再配布でも検証済みの新しいReleaseを作る。生成やアップロードに失敗した場合や、実行中にさらに新しいデータが公開された場合は従来のlatestを維持する。
 
 手動再生成はsource側のPublishをforce_download=trueで実行する。ZIPのみの再生成は本repoのPublish Integrated-data ZIP downloadsを手動実行する。別称編集の既存build/publishも同じIntegrated-data生成処理を使う。
 実環境での検証結果・障害原因と修正は [2026-10-29検証記録](integrated-data-validation-20261029.md) を参照する。

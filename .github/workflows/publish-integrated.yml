@@ -3,12 +3,6 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths:
-      - jp/Integrated-data/**
-      - metadata/jp/integrated.json
-      - metadata/jp/current.json
-      - scripts/package-integrated.py
-      - .github/workflows/publish-integrated.yml
 permissions:
   contents: write
 concurrency:
@@ -16,6 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   publish:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -25,14 +20,40 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /jp/Integrated-data/
             /metadata/jp/current.json
-            /metadata/jp/integrated.json
             /scripts/package-integrated.py
-      - name: Check publication inputs
+      - name: Resolve previous published build
         id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if test -f metadata/jp/integrated.json; then echo ready=true >> "$GITHUB_OUTPUT"; else echo ready=false >> "$GITHUB_OUTPUT"; fi
+          set -euo pipefail
+          current_build="$(jq -er '.buildId' metadata/jp/current.json)"
+          base_release="$RUNNER_TEMP/delta-base.json"
+          printf 'null\n' > "$base_release"
+          tags="$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 \
+            --json tagName,isLatest,publishedAt \
+            --jq '[.[] | select(.tagName | startswith("integrated-jp-"))] | sort_by(.isLatest, .publishedAt) | reverse | .[].tagName')"
+          first=true
+          while IFS= read -r previous_tag && [[ -n "$previous_tag" ]]; do
+            previous="$RUNNER_TEMP/previous-manifest.json"
+            gh release download "$previous_tag" --pattern manifest.json --output "$previous" --clobber
+            jq -e --arg tag "$previous_tag" '.tag == $tag and (.header.buildId | type == "string")' "$previous" >/dev/null
+            if [[ "$(jq -r '.header.buildId' "$previous")" != "$current_build" ]]; then
+              jq '{tag, revision, header}' "$previous" > "$base_release"
+              break
+            fi
+            if jq -e 'has("delta")' "$previous" >/dev/null; then
+              if [[ "$first" == true && "$GITHUB_EVENT_NAME" == push ]]; then
+                echo 'This build is already published.' >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              jq '.delta.base' "$previous" > "$base_release"
+              break
+            fi
+            first=false
+          done <<< "$tags"
+          echo ready=true >> "$GITHUB_OUTPUT"
       - name: Package and verify each folder
         if: steps.gate.outputs.ready == 'true'
         id: package
@@ -41,7 +62,17 @@ jobs:
           version_code="$(node -p 'JSON.parse(require("fs").readFileSync("metadata/jp/current.json","utf8")).versionCode')"
           tag="integrated-jp-$version_code-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
           output="$RUNNER_TEMP/integrated-zips"
-          python3 scripts/package-integrated.py . "$output" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$tag"
+          git sparse-checkout add '/jp/Integrated-data/' '/metadata/jp/integrated.json'
+          base_release="$RUNNER_TEMP/delta-base.json"
+          base_args=()
+          if jq -e '. != null' "$base_release" >/dev/null; then
+            base_revision="$(jq -er '.revision | select(test("^[0-9a-f]{40}$"))' "$base_release")"
+            git fetch --no-tags --depth=1 --filter=blob:none origin "$base_revision"
+            base_inventory="$RUNNER_TEMP/delta-base-inventory.json"
+            git show "$base_revision:metadata/jp/integrated.json" > "$base_inventory"
+            base_args=(--base "$base_release" "$base_inventory")
+          fi
+          python3 scripts/package-integrated.py . "$output" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$tag" "${base_args[@]}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "output=$output" >> "$GITHUB_OUTPUT"
       - name: Upload verified draft and promote complete release
@@ -52,7 +83,7 @@ jobs:
           OUTPUT: ${{ steps.package.outputs.output }}
         run: |
           set -euo pipefail
-          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "JP Integrated-data $TAG" --notes 'Verified complete folder archives. Read manifest.json and verify SHA256 before replacing local data.'
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "JP Integrated-data $TAG" --notes 'Verified full and incremental folder archives. Read manifest.json for the base build and SHA256.'
           gh release upload "$TAG" "$OUTPUT"/*.zip "$OUTPUT/manifest.json"
           release_id="$(gh release view "$TAG" --json databaseId --jq .databaseId)"
           gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/uploaded-release.json"
