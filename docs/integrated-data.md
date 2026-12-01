@@ -57,3 +57,5 @@ manifest.jsonのheaderにversionCode/versionName/datasetId/buildId、revisionに
 
 手動再生成はsource側のPublishをforce_download=trueで実行する。ZIPのみの再生成は本repoのPublish Integrated-data ZIP downloadsを手動実行する。別称編集の既存build/publishも同じIntegrated-data生成処理を使う。
 実環境での検証結果・障害原因と修正は [2026-10-29検証記録](integrated-data-validation-20261029.md) を参照する。
+
+2026-12-02の初回差分対応公開では、配布済み16.0.0と16.0.3の統合実体54,861ファイルが同一だった。フルZIP 10本と差分0件のmanifestを公開し、フルZIP全10本のSHA256が旧公開版と一致した。別途、15.7.4と比較した追加・変更623件のうち、Unitの22件を現行Git上の実ファイルでZIP化し、全件を照合した。 [公開Action](https://github.com/sinsuirakv0/KBC-rakv0-assets/actions/runs/46708192359)
