@@ -44,7 +44,8 @@ jobs:
               break
             fi
             if jq -e 'has("delta")' "$previous" >/dev/null; then
-              if [[ "$first" == true && "$GITHUB_EVENT_NAME" == push ]]; then
+              if [[ "$first" == true && "$GITHUB_EVENT_NAME" == push ]] &&
+                jq -e '.delta == null or ((.delta.archives | keys) == (.archives | keys))' "$previous" >/dev/null; then
                 echo 'This build is already published.' >> "$GITHUB_STEP_SUMMARY"
                 exit 0
               fi
@@ -54,7 +55,7 @@ jobs:
             first=false
           done <<< "$tags"
           echo ready=true >> "$GITHUB_OUTPUT"
-      - name: Package and verify each folder
+      - name: Package and verify full and delta folder ZIPs
         if: steps.gate.outputs.ready == 'true'
         id: package
         run: |

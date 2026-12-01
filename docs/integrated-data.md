@@ -39,7 +39,16 @@ manifest.jsonのheaderにversionCode/versionName/datasetId/buildId、revisionに
 
 ### フォルダ別の差分ZIP
 
-同じReleaseに `Data.zip` などのフルZIPと `delta-Data.zip` などの差分ZIPを置く。差分ZIPの中身はフルZIPと同じく `Data/` からのパス。前回の公開版から追加されたファイルと、同じパスで内容が変わったファイルを含む。追加・変更がないフォルダの差分ZIPは省略する。
+同じReleaseに `Data.zip` などのフルZIPと `delta-Data.zip` などの差分ZIPを置く。前回の公開版から追加されたファイルと、同じパスで内容が変わったファイルについて、ファイル全体を収録する。変更がなければ空の差分ZIPを生成し、manifestの `fileCount` は `0` になる。
+
+`delta-Data.zip` の中のパス例
+
+```text
+Data/new-file.csv
+Data/subfolder/changed-file.csv
+```
+
+ZIPを手元の `Integrated-data/` に展開すると、既存の `Data/` に新規ファイルが追加され、同じパスのファイルが置き換わる。ZIPに版番号や `Integrated-data/` の階層は含めない。削除対象は別途manifestを参照する。
 
 `manifest.json` の `archives` はフルZIP、`delta.archives` は差分ZIP。`delta.base` は比較元のReleaseタグ、Gitコミット、ヘッダーを示す。更新先のbuildIdはmanifest直下の `header.buildId` にある。削除パスは `delta.removedPaths` にまとめる。比較元の公開版がない場合は `delta` が `null` になる。
 
@@ -53,7 +62,7 @@ manifest.jsonのheaderにversionCode/versionName/datasetId/buildId、revisionに
 4. `scripts/package-integrated.py` の `verify_files()` が原本を検証し、`build_delta()` が旧版・現行版のパスとsize/SHA256で追加・変更・削除を判定する。`package_folders()` がフル・差分の両方を同じパス規則でZIP化して内容とCRCを検証する。
 5. draft Releaseへ全ZIPとmanifestをuploadし、GitHub上のsize/digestも確認。全て揃った後だけReleaseを公開してlatestを切り替える。
 
-公開済みと同じbuildIdのpushでは配布を省略する。手動で同じbuildIdを再配布する場合は同じ比較元を使う。手動再配布でも検証済みの新しいReleaseを作る。生成やアップロードに失敗した場合や、実行中にさらに新しいデータが公開された場合は従来のlatestを維持する。
+フルZIPと差分ZIPの組を公開済みなら、同じbuildIdのpushでは配布を省略する。手動で同じbuildIdを再配布する場合は同じ比較元を使う。手動再配布でも検証済みの新しいReleaseを作る。生成やアップロードに失敗した場合や、実行中にさらに新しいデータが公開された場合は従来のlatestを維持する。
 
 手動再生成はsource側のPublishをforce_download=trueで実行する。ZIPのみの再生成は本repoのPublish Integrated-data ZIP downloadsを手動実行する。別称編集の既存build/publishも同じIntegrated-data生成処理を使う。
 実環境での検証結果・障害原因と修正は [2026-10-29検証記録](integrated-data-validation-20261029.md) を参照する。

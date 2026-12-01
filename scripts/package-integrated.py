@@ -31,11 +31,14 @@ def verify_files(root, entries):
     return actual
 
 
-def package_folders(root, output, names, entries, release_url, prefix=""):
+def group_files(names):
     groups = {}
     for name in names:
         groups.setdefault(name.split("/", 1)[0], []).append(name)
+    return groups
 
+
+def package_folders(root, output, groups, entries, release_url, prefix=""):
     archives = {}
     for group, group_names in groups.items():
         archive_path = output / f"{prefix}{group}.zip"
@@ -65,7 +68,7 @@ def package_folders(root, output, names, entries, release_url, prefix=""):
     return archives
 
 
-def build_delta(root, output, integrated, release_url, base_release, base_inventory):
+def build_delta(root, output, integrated, groups, release_url, base_release, base_inventory):
     if base_release["header"] != base_inventory["header"]:
         raise ValueError("Delta base does not match published release")
     if base_release["header"]["buildId"] == integrated["header"]["buildId"]:
@@ -79,9 +82,14 @@ def build_delta(root, output, integrated, release_url, base_release, base_invent
         name for name in current.keys() & previous.keys()
         if any(current[name][key] != previous[name][key] for key in ("size", "sha256"))
     }
+    updates = added | changed
+    delta_groups = {
+        group: [name for name in names if name in updates]
+        for group, names in groups.items()
+    }
     return {
         "base": base_release,
-        "archives": package_folders(root, output, sorted(added | changed), current, release_url, "delta-"),
+        "archives": package_folders(root, output, delta_groups, current, release_url, "delta-"),
         "removedPaths": sorted(previous.keys() - current.keys()),
         "addedCount": len(added),
         "changedCount": len(changed),
@@ -106,13 +114,14 @@ def main():
     root = (args.root / "jp/Integrated-data").resolve()
     entries = integrated["files"]
     names = verify_files(root, entries)
+    groups = group_files(names)
     args.output.mkdir(parents=True, exist_ok=True)
     release_url = f"https://github.com/{args.repository}/releases/download/{args.tag}"
-    archives = package_folders(root, args.output, names, entries, release_url)
+    archives = package_folders(root, args.output, groups, entries, release_url)
     delta = None
     if args.base:
         base_release, base_inventory = map(read_json, args.base)
-        delta = build_delta(root, args.output, integrated, release_url, base_release, base_inventory)
+        delta = build_delta(root, args.output, integrated, groups, release_url, base_release, base_inventory)
     manifest = {
         "schemaVersion": 1,
         "header": integrated["header"],
