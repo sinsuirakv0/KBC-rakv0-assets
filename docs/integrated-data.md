@@ -57,8 +57,8 @@ ZIPを手元の `Integrated-data/` に展開すると、既存の `Data/` に新
 ## GitHub Actions
 
 1. battlecats-apkの通常Publish: 取得・署名・復号・旧フォルダ移行・索引生成・再生成一致・障害境界検証。
-2. 同じジョブでIntegrated-dataの生成と全件検証、元APK Release保全、raw/補完/索引/metadata/Integrated-dataを1コミットでpush。
-3. `publish-integrated.yml` はmainへのpushを受け、配布済みbuildIdを確認する。データ更新がある場合は公開済みmanifestの固定コミットから比較用の `metadata/jp/integrated.json` を取得する。大規模な差分でも起動できるように、GitHubのパスフィルターは使わずジョブ内で判定する。
+2. 同じワークフローでIntegrated-dataの生成、元APK Release保全、候補コミット作成、フル・差分ZIP生成と検証までを行う。ZIPの検証に成功してから候補コミットをpushする。
+3. `publish-integrated.yml` はmainへのpushを受け、配布済みbuildIdを確認する。更新時は同じコードでZIPを作り直して公開する。両方のワークフローが `scripts/integrated-zip-ci.sh` を使い、`resolve_integrated_zip_base()` が公開済みmanifestから比較元を決め、`package_integrated_zips()` がその固定コミットの台帳を取得してPythonの生成処理を呼ぶ。大規模な差分でも起動できるように、GitHubのパスフィルターは使わずジョブ内で判定する。
 4. `scripts/package-integrated.py` の `verify_files()` が原本を検証し、`build_delta()` が旧版・現行版のパスとsize/SHA256で追加・変更・削除を判定する。`package_folders()` がフル・差分の両方を同じパス規則でZIP化して内容とCRCを検証する。
 5. draft Releaseへ全ZIPとmanifestをuploadし、GitHub上のsize/digestも確認。全て揃った後だけReleaseを公開してlatestを切り替える。
 
