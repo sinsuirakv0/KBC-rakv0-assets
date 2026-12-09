@@ -56,6 +56,16 @@ ZIPを手元の `Integrated-data/` に展開すると、既存の `Data/` に新
 
 ## GitHub Actions
 
+### 消失アセットの補完
+
+`overrides/jp/historical/<分類>/<ファイル>` が補完元で、`metadata/jp/historical-sources.json` に署名検証した元APKの版、取得元、packまたはassetのパス、size、SHA-256、公開根拠を記録する。最新版更新時の保全には、直前の検証済み統合物のコミットと採用元パスを記録する。
+
+Rustの `historical::select` は現行採用元に存在しないパスを `indexes/historical.json` に出力する。サーバー素材を含む現行パスが再登場した場合は現行側が優先される。補完元は保管を続ける。`integrated-data.mjs` は両索引から統合実体を作り、`metadata/jp/integrated.json` に `sourceKind: "historical"` と `provenance` を記録する。復元ワークフローでは `build --additions-only` を使い、既存ファイルのハッシュと最新版の識別情報を維持する。
+
+配布マニフェストの `historical.index` は出典を含む `historical-index.json` のURL、サイズ、SHA-256を持つ。`historical.archives` は `historical-Data.zip` 等のフルZIP、`historical.delta` は `delta-historical-Data.zip` 等の差分と削除パスを持つ。ZIPの中のパスは `Data/example.csv` 等の分類付き相対パス。復元した素材を扱う機能でこの索引とZIPを使用する。現行取込が参照する `archives`、`delta`、`indexes/assets.json` には現行データが入る。
+
+### 現行の生成と配布
+
 1. battlecats-apkの通常Publish: 取得・署名・復号・旧フォルダ移行・索引生成・再生成一致・障害境界検証。
 2. 同じワークフローでIntegrated-dataの生成、元APK Release保全、候補コミット作成、フル・差分ZIP生成と検証までを行う。ZIPの検証に成功してから候補コミットをpushする。
 3. `publish-integrated.yml` はmainへのpushを受け、配布済みbuildIdを確認する。更新時は同じコードでZIPを作り直して公開する。両方のワークフローが `scripts/integrated-zip-ci.sh` を使い、`resolve_integrated_zip_base()` が公開済みmanifestから比較元を決め、`package_integrated_zips()` がその固定コミットの台帳を取得してPythonの生成処理を呼ぶ。大規模な差分でも起動できるように、GitHubのパスフィルターは使わずジョブ内で判定する。

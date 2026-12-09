@@ -38,6 +38,13 @@ def group_files(names):
     return groups
 
 
+def partition(document, historical):
+    return {**document, "files": {
+        name: entry for name, entry in document["files"].items()
+        if (entry.get("sourceKind") == "historical") == historical
+    }}
+
+
 def package_folders(root, output, groups, entries, release_url, prefix=""):
     archives = {}
     for group, group_names in groups.items():
@@ -68,7 +75,7 @@ def package_folders(root, output, groups, entries, release_url, prefix=""):
     return archives
 
 
-def build_delta(root, output, integrated, groups, release_url, base_release, base_inventory):
+def build_delta(root, output, integrated, groups, release_url, base_release, base_inventory, prefix="delta-"):
     if base_release["header"] != base_inventory["header"]:
         raise ValueError("Delta base does not match published release")
     if base_release["header"]["buildId"] == integrated["header"]["buildId"]:
@@ -89,7 +96,7 @@ def build_delta(root, output, integrated, groups, release_url, base_release, bas
     }
     return {
         "base": base_release,
-        "archives": package_folders(root, output, delta_groups, current, release_url, "delta-"),
+        "archives": package_folders(root, output, delta_groups, current, release_url, prefix),
         "removedPaths": sorted(previous.keys() - current.keys()),
         "addedCount": len(added),
         "changedCount": len(changed),
@@ -114,14 +121,25 @@ def main():
     root = (args.root / "jp/Integrated-data").resolve()
     entries = integrated["files"]
     names = verify_files(root, entries)
-    groups = group_files(names)
+    active = partition(integrated, False)
+    historical = partition(integrated, True)
+    groups = group_files(sorted(active["files"]))
+    historical_groups = group_files(sorted(historical["files"]))
+    for name, entry in historical["files"].items():
+        source = entry.get("provenance", {})
+        if not source.get("permission") or any(source.get(key) != entry[key] for key in ("size", "sha256")):
+            raise ValueError(f"Missing historical provenance: {name}")
     args.output.mkdir(parents=True, exist_ok=True)
     release_url = f"https://github.com/{args.repository}/releases/download/{args.tag}"
     archives = package_folders(root, args.output, groups, entries, release_url)
-    delta = None
+    delta = history_delta = None
     if args.base:
         base_release, base_inventory = map(read_json, args.base)
-        delta = build_delta(root, args.output, integrated, groups, release_url, base_release, base_inventory)
+        delta = build_delta(root, args.output, active, groups, release_url, base_release, partition(base_inventory, False))
+        history_base = partition(base_inventory, True)
+        if historical_groups or history_base["files"]:
+            history_delta = build_delta(root, args.output, historical, historical_groups, release_url,
+                                        base_release, history_base, "delta-historical-")
     manifest = {
         "schemaVersion": 1,
         "header": integrated["header"],
@@ -131,12 +149,22 @@ def main():
         "archives": archives,
         "delta": delta,
     }
+    if historical_groups or history_delta is not None:
+        index = args.output / "historical-index.json"
+        index.write_text(json.dumps(historical, ensure_ascii=True) + "\n", encoding="utf-8")
+        manifest["historical"] = {
+            "index": {"file": index.name, "size": index.stat().st_size, "sha256": file_hash(index),
+                      "url": f"{release_url}/{index.name}"},
+            "archives": package_folders(root, args.output, historical_groups, entries, release_url, "historical-"),
+            "delta": history_delta,
+        }
     (args.output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=True) + "\n", encoding="utf-8")
     print(json.dumps({
         "versionCode": current["versionCode"],
         "files": len(names),
         "archives": len(archives),
         "musicFiles": archives.get("music", {}).get("fileCount", 0),
+        "historicalFiles": len(historical["files"]),
         "deltaArchives": len(delta["archives"]) if delta else 0,
         "added": delta["addedCount"] if delta else 0,
         "changed": delta["changedCount"] if delta else 0,
