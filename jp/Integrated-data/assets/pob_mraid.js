@@ -246,7 +246,8 @@
         EXPOSURE_CHANGE     : 'exposureChange', // MRAID 3.0
         VIEWABLE_CHANGE     : 'viewableChange', // Deprecated in MRAID 3.0
         SIZE_CHANGE         : 'sizeChange',
-        AUDIO_VOLUME_CHANGE : 'audioVolumeChange'
+        AUDIO_VOLUME_CHANGE : 'audioVolumeChange',
+        APP_INSTALL_STATUS  : "appInstallStatus", // Custom event for app install status, not defined in MRAID specs, added SDK v4.11.0
     };
 
     var STATES = {
@@ -339,6 +340,7 @@
         expandProperties: {
             width: 0,
             height: 0,
+            useCustomClose: false,
             isModal: true,
         },
 
@@ -569,11 +571,64 @@
         setProperties(config.location, props);
     };
 
-    /**
-     * Set multiple configuration properties at once
-     * @param {obj} conf
-     */
-    mraidService.setConfig = function(conf) {
+       /**
+       * Custom implementation to request app install status
+       * @since OpenWrap SDK v5.0.0
+       * @param {*} deeplink, the deeplink of the app to check for installation status.
+       */
+      mraidService.requestAppInstallStatus = function (deeplink) {
+        // If app install status request is already in progress, throw error return.
+        if (mraidService._isAppInstallRequestInProgress) {
+          const ALREADY_IN_PROGRESS_ERROR_MESSAGE = "App install status request already in progress";
+          console.log(ALREADY_IN_PROGRESS_ERROR_MESSAGE);
+          mraidService.handleMethodError( ALREADY_IN_PROGRESS_ERROR_MESSAGE, "appInstallStatus");
+          return;
+        }
+        mraidService._currentAppInstallRequest = deeplink;
+        // Update the flag for app install status request in progress.
+        mraidService._isAppInstallRequestInProgress = true;
+        // Create a timeout, if the response is not received within 1 second, fire an event with appInstallStatus = -1
+        mraidService._checkAppInstallStatusTimeout = setTimeout(() => {
+          mraidService.onAppInstallStatusReceived(deeplink, -1);
+        }, 1000);
+        mraidService.nativeInvoke("requestAppInstallStatus", { deeplink: deeplink });
+      };
+
+      /**
+       * Called when the app install status is received from the native layer.
+       * @since OpenWrap SDK v5.0.0
+       * @param {*} deeplink, the deeplink of the app to check for installation
+       * @param {*} appInstallStatus 1 if the app is installed, 0 if the app is not installed, -1 if the native layer failed to check the app install status
+       */
+      mraidService.onAppInstallStatusReceived = function (deeplink, appInstallStatus) {
+        if ( mraidService._isAppInstallRequestInProgress &&
+          mraidService._currentAppInstallRequest === deeplink ) {
+          // Clear timeout if it is still pending or not delegated.
+          if (mraidService._checkAppInstallStatusTimeout) {
+            clearTimeout(mraidService._checkAppInstallStatusTimeout);
+            mraidService._checkAppInstallStatusTimeout = null;
+          }
+
+          // Explicitly fire APP_INSTALL_STATUS event with required data.
+          mraidService.fireEvent(EVENTS.APP_INSTALL_STATUS, {
+            deeplink: deeplink,
+            appInstallStatus: appInstallStatus,
+          });
+          // Reset _isAppInstallRequestInProgress flag
+          mraidService._isAppInstallRequestInProgress = false;
+          mraidService._currentAppInstallRequest = null;
+        } else {
+          const APP_INSTALL_STATUS_ERROR_MESSAGE = "Can not fire APP_INSTALL_STATUS event for deeplink " + deeplink + " as app install status is not requested.";
+          console.log(APP_INSTALL_STATUS_ERROR_MESSAGE);
+          mraidService.handleMethodError( APP_INSTALL_STATUS_ERROR_MESSAGE, "appInstallStatus");
+        }
+      };
+
+      /**
+       * Set multiple configuration properties at once
+       * @param {obj} conf
+       */
+      mraidService.setConfig = function (conf) {
         var has = function (prop) { return conf.hasOwnProperty(prop); };
 
         has('state') && this.setState(conf.state);
@@ -663,12 +718,14 @@
         },
 
         /**
-         * Deprecated in MRAID 3.0
-         * For MRAID 2.0 or older version ads in MRAID 3.0 containers,
-         * useCustomClose() request will be ignored by the host
+         * useCustomClose() request to use a custom close button
+         * followed by close() event on click of it
          */
-        useCustomClose: function() {
-            return;
+        useCustomClose: function(shouldUseCustomClose) {
+            var properties = mraid.getExpandProperties();
+            properties.useCustomClose = shouldUseCustomClose;
+            mraid.setExpandProperties(properties);
+            mraidService.nativeInvoke('useCustomClose', { shouldUseCustomClose: shouldUseCustomClose });
         },
 
         expand: function(url) {
@@ -749,7 +806,35 @@
             } else {
                 mraidService.nativeInvoke('createCalendarEvent', { event: JSON.stringify(event.parameters) });
             }
-        }
+        },
+
+        /**
+         * OpenWrap SDK App Install Status feature.
+         * This will help creative to check if the app with a specific app deeplink.
+         * Creative can use this feature to show a specific CTA button like "Add To Cart" or "Book now" etc. based on the app install status.
+         * Make sure to use the API when Mraid is ready.
+         * This API support standard Android deeplink and <a href="https://help.pubmatic.com/openwrap/reference/deep-linking">PubMatic Specified deeplink</a>.
+         * Note: This feature is not supported in the MRAID spec.
+         *
+         * Usage:
+         *
+         * // Usage by creatives
+         * step 1: set the appInstallStatus event listener
+         * mraid.addEventListener('appInstallStatus', function(data) {
+         *   // appInstallStatus 1 if the app is installed, 0 if the app is not installed,
+         *   // -1 if the native layer failed to check the app install status
+         *   console.log(`App ${data.deeplink} is ${data.appInstallStatus === 1 ? 'installed' : 'not installed'}`);
+         * });
+         *
+         * Step 2: call the appInstallStatus method
+         * mraid.requestAppInstallStatus("example://product/1234");
+         *
+         * @since OpenWrap SDK v5.0.0
+         * @param {*} deeplink, the deeplink of the App to check for installation status
+         */
+        requestAppInstallStatus: function (deeplink) {
+          mraidService.requestAppInstallStatus(deeplink);
+        },
     };
 
     /**************************************************************************
