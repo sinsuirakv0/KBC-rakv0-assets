@@ -78,3 +78,15 @@ Rustの `historical::select` は現行採用元に存在しないパスを `inde
 実環境での検証結果・障害原因と修正は [2026-10-29検証記録](integrated-data-validation-20261029.md) を参照する。
 
 2026-12-02の初回差分対応公開では、配布済み16.0.0と16.0.3の統合実体54,861ファイルが同一だった。フルZIP 10本と差分0件のmanifestを公開し、フルZIP全10本のSHA256が旧公開版と一致した。別途、15.7.4と比較した追加・変更623件のうち、Unitの22件を現行Git上の実ファイルでZIP化し、全件を照合した。 [公開Action](https://github.com/sinsuirakv0/KBC-rakv0-assets/actions/runs/46708192359)
+
+
+### Botによる並行配布
+
+Bot起動時は `parallel_pipeline=true` と共通の `update_id` を指定してAPK、ZIP、Webを同時起動する。手動・従来の起動方法は従来の順序を維持する。
+
+- APK: 生成・署名・データ整合性・元APK保管を検証して候補commitを作り、`jp-pipeline-candidate` にreceiptを送る。
+- ZIP: 候補commitを固定して取得し、フル・差分を一度だけ生成・検証、`jp-pipeline-zip-verified` を更新する。APKはこのreceiptを受けて候補をmainへ昇格する。
+- ZIP: mainが同じ候補commitになったことを確認してからReleaseを公開（同版なら既存Releaseを検証・再利用）。`jp-pipeline-zip-published` でWebへ通知する。
+- Web: CLI/依存準備は起動直後に実施。ZIP公開receiptを確認して同一buildIdのみを生成・独立検証する。
+
+receiptは各固定ブランチの `ready.json` に保存する。実行ID・版・buildId・commit・テスト区分を照合し、古い版や同版の別テストで待機を解除しない。mainの上書きやReleaseの重複作成は行わない。候補commitは公開用の検証済みデータだが、ZIP検証を通るまでmainに昇格しない。
