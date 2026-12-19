@@ -53,6 +53,9 @@ jobs:
         run: |
           python3 scripts/test-integrated-release.py
           bash scripts/test-jp-pipeline-handoff.sh
+      - name: Preload unchanged integrated objects while APK processing runs
+        if: inputs.parallel_pipeline
+        run: git sparse-checkout add '/jp/Integrated-data/' '/metadata/jp/integrated.json'
       - name: Wait for the verified candidate of this update
         if: inputs.parallel_pipeline
         id: upstream
@@ -150,7 +153,7 @@ jobs:
           set -euo pipefail
           python3 scripts/integrated-release.py verify metadata/jp/current.json "$RUNNER_TEMP/existing-manifest.json" "$RUNNER_TEMP/existing-release.json" "$GITHUB_REPOSITORY" --output "$OUTPUT"
           echo 'Rebuilt ZIPs and manifest match the existing release. No duplicate publication.' >> "$GITHUB_STEP_SUMMARY"
-      - name: Signal the ZIP preflight and wait for promotion to main
+      - name: Signal the ZIP preflight and confirm candidate promotion to main
         if: inputs.parallel_pipeline
         env:
           UPDATE_ID: ${{ inputs.update_id }}
@@ -211,7 +214,7 @@ jobs:
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" == "$REVISION" ]]
           echo "Manifest: https://github.com/$GITHUB_REPOSITORY/releases/latest/download/manifest.json" >> "$GITHUB_STEP_SUMMARY"
           echo "Music: https://github.com/$GITHUB_REPOSITORY/releases/latest/download/music.zip" >> "$GITHUB_STEP_SUMMARY"
-      - name: Signal the verified ZIP publication to Web
+      - name: Signal verified ZIP publication
         if: inputs.parallel_pipeline
         env:
           UPDATE_ID: ${{ inputs.update_id }}
@@ -223,3 +226,4 @@ jobs:
           source scripts/jp-pipeline-handoff.sh
           pipeline_wait_main "$CANDIDATE_REVISION"
           pipeline_write . zip-published "$CANDIDATE_REVISION" metadata/jp/current.json
+
