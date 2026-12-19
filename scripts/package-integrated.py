@@ -1,5 +1,7 @@
 ﻿import argparse
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
+import os
 import json
 import pathlib
 import zipfile
@@ -46,8 +48,10 @@ def partition(document, historical):
 
 
 def package_folders(root, output, groups, entries, release_url, prefix=""):
-    archives = {}
-    for group, group_names in groups.items():
+    # Each archive owns a disjoint output path. Execute the expensive compression and
+    # CRC checks concurrently, but keep the original ordered manifest and ZIP entries.
+    def package_group(item):
+        group, group_names = item
         archive_path = output / f"{prefix}{group}.zip"
         with zipfile.ZipFile(archive_path, "w", allowZip64=True) as archive:
             for name in group_names:
@@ -64,7 +68,7 @@ def package_folders(root, output, groups, entries, release_url, prefix=""):
         size = archive_path.stat().st_size
         if size >= 1_900_000_000:
             raise ValueError(f"Release asset exceeds size limit: {archive_path.name}")
-        archives[group] = {
+        return group, {
             "file": archive_path.name,
             "size": size,
             "sha256": file_hash(archive_path),
@@ -72,7 +76,11 @@ def package_folders(root, output, groups, entries, release_url, prefix=""):
             "uncompressedSize": sum(entries[name]["size"] for name in group_names),
             "url": f"{release_url}/{archive_path.name}",
         }
-    return archives
+    if not groups:
+        return {}
+    workers = min(4, os.cpu_count() or 1, len(groups))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return dict(pool.map(package_group, groups.items()))
 
 
 def build_delta(root, output, integrated, groups, release_url, base_release, base_inventory, prefix="delta-"):
