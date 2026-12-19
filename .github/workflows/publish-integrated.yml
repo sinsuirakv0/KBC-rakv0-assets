@@ -1,6 +1,24 @@
 name: Publish Integrated-data ZIP downloads
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.update_id != '' && format('JP {0} {1}', inputs.expected_version, inputs.update_id) || 'Publish Integrated-data ZIP downloads' }}
 on:
   workflow_dispatch:
+    inputs:
+      expected_version:
+        description: Publish only this verified JP version
+        type: string
+        default: ''
+      expected_build_id:
+        description: Require the verified build selected by the JP coordinator
+        type: string
+        default: ''
+      update_id:
+        description: Correlation ID from the JP update coordinator
+        type: string
+        default: ''
+      test_rebuild:
+        description: Repackage and publish even if the JP build is already published
+        type: boolean
+        default: false
   push:
     branches: [main]
 permissions:
@@ -27,11 +45,24 @@ jobs:
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          EXPECTED_BUILD_ID: ${{ inputs.expected_build_id }}
+          TEST_REBUILD: ${{ inputs.test_rebuild }}
         run: |
           set -euo pipefail
           source scripts/integrated-zip-ci.sh
+          actual="$(jq -er 'select(.status == "verified" and .sourceRegion == "jp") | .versionName' metadata/jp/current.json)"
+          if [[ -n "$EXPECTED_VERSION" && "$EXPECTED_VERSION" != "$actual" ]]; then
+            echo 'Expected JP version differs from the checked-out publication' >&2
+            exit 1
+          fi
+          if [[ -n "$EXPECTED_BUILD_ID" && "$(jq -er .buildId metadata/jp/current.json)" != "$EXPECTED_BUILD_ID" ]]; then
+            echo 'Expected JP build differs from the checked-out publication' >&2
+            exit 1
+          fi
+          if [[ "$TEST_REBUILD" == true && -z "$EXPECTED_VERSION" ]]; then exit 1; fi
           skip_published=false
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then skip_published=true; fi
+          if [[ "$GITHUB_EVENT_NAME" == push || ( -n "$EXPECTED_VERSION" && "$TEST_REBUILD" != true ) ]]; then skip_published=true; fi
           resolve_integrated_zip_base "$GITHUB_REPOSITORY" metadata/jp/current.json \
             "$RUNNER_TEMP/delta-base.json" "$skip_published" >> "$GITHUB_OUTPUT"
       - name: Package and verify full and delta folder ZIPs
@@ -73,7 +104,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/contents/metadata/jp/current.json?ref=main" --jq .content | base64 --decode > "$RUNNER_TEMP/latest-current.json"
           if ! node -e 'const fs=require("fs");process.exit(JSON.parse(fs.readFileSync("metadata/jp/current.json","utf8")).buildId===JSON.parse(fs.readFileSync(process.argv[1],"utf8")).buildId?0:1)' "$RUNNER_TEMP/latest-current.json"; then
             echo 'Superseded publication retained as draft.' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            exit 1
           fi
           gh release edit "$TAG" --draft=false --latest
           echo "Manifest: https://github.com/$GITHUB_REPOSITORY/releases/latest/download/manifest.json" >> "$GITHUB_STEP_SUMMARY"
