@@ -72,7 +72,7 @@ Rustの `historical::select` は現行採用元に存在しないパスを `inde
 4. `scripts/package-integrated.py` の `verify_files()` が原本を検証し、`build_delta()` が旧版・現行版のパスとsize/SHA256で追加・変更・削除を判定する。`package_folders()` がフル・差分の両方を同じパス規則でZIP化して内容とCRCを検証する。
 5. draft Releaseへ全ZIPとmanifestをuploadし、GitHub上のsize/digestも確認。全て揃った後だけReleaseを公開してlatestを切り替える。
 
-フルZIPと差分ZIPの組を公開済みなら、同じbuildIdのpushでは配布を省略する。手動で同じbuildIdを再配布する場合は同じ比較元を使う。手動再配布でも検証済みの新しいReleaseを作る。生成やアップロードに失敗した場合や、実行中にさらに新しいデータが公開された場合は従来のlatestを維持する。
+同一versionCodeに新しいReleaseを重複作成しない。公開済みなら既存のtag、commit、manifest、全ZIPのsizeとSHA256を検証して再利用する。手動再実行・Botのテストは元の差分比較元を使用して再生成し、既存のZIP・manifestと完全一致した時だけ成功とする。別のbuildIdや実体台帳、異なるファイルは同じ版として公開しない。新版は固定tag `integrated-jp-<versionCode>-1-1` を用い、中断時のdraftは同じcommitで再開する。旧来の重複Releaseは版固定URLや差分参照を保護するため自動削除しない。生成やアップロードに失敗した場合や、実行中にさらに新しいデータが公開された場合は従来のlatestを維持する。
 
 手動再生成はsource側のPublishをforce_download=trueで実行する。ZIPのみの再生成は本repoのPublish Integrated-data ZIP downloadsを手動実行する。別称編集の既存build/publishも同じIntegrated-data生成処理を使う。
 実環境での検証結果・障害原因と修正は [2026-10-29検証記録](integrated-data-validation-20261029.md) を参照する。

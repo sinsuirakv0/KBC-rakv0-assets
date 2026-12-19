@@ -16,7 +16,7 @@ on:
         type: string
         default: ''
       test_rebuild:
-        description: Repackage and publish even if the JP build is already published
+        description: Repackage and verify the existing publication without creating duplicate releases
         type: boolean
         default: false
   push:
@@ -41,7 +41,11 @@ jobs:
             /metadata/jp/current.json
             /scripts/package-integrated.py
             /scripts/integrated-zip-ci.sh
-      - name: Resolve previous published build
+            /scripts/integrated-release.py
+            /scripts/test-integrated-release.py
+      - name: Test release selection and duplicate protection
+        run: python3 scripts/test-integrated-release.py
+      - name: Resolve the unique JP release and previous build
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -61,40 +65,96 @@ jobs:
             exit 1
           fi
           if [[ "$TEST_REBUILD" == true && -z "$EXPECTED_VERSION" ]]; then exit 1; fi
-          skip_published=false
-          if [[ "$GITHUB_EVENT_NAME" == push || ( -n "$EXPECTED_VERSION" && "$TEST_REBUILD" != true ) ]]; then skip_published=true; fi
-          resolve_integrated_zip_base "$GITHUB_REPOSITORY" metadata/jp/current.json \
-            "$RUNNER_TEMP/delta-base.json" "$skip_published" >> "$GITHUB_OUTPUT"
+          # 再実行でも一つの版に一つの固定Releaseを利用する。既存の版固定URLは変更しない。
+          gh api "repos/$GITHUB_REPOSITORY/contents/metadata/jp/current.json?ref=main" --jq .content | base64 --decode > "$RUNNER_TEMP/latest-current.json"
+          [[ "$(jq -er .buildId metadata/jp/current.json)" == "$(jq -er .buildId "$RUNNER_TEMP/latest-current.json")" ]] || { echo 'Publication superseded'; exit 1; }
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | {tag_name, draft, prerelease, target_commitish, id, published_at}' | jq -s '.' > "$RUNNER_TEMP/releases.json"
+          python3 scripts/integrated-release.py plan metadata/jp/current.json "$RUNNER_TEMP/releases.json" "$GITHUB_SHA" > "$RUNNER_TEMP/release-plan.json"
+          mode="$(jq -er .mode "$RUNNER_TEMP/release-plan.json")"
+          tag="$(jq -er .tag "$RUNNER_TEMP/release-plan.json")"
+          revision="$(jq -er .revision "$RUNNER_TEMP/release-plan.json")"
+          printf 'mode=%s\ntag=%s\nrevision=%s\n' "$mode" "$tag" "$revision" >> "$GITHUB_OUTPUT"
+          if [[ "$mode" != new && "$revision" != "$GITHUB_SHA" ]]; then
+            # 同版・同buildIdでも公開時の実体台帳と異なる候補は公開しない。
+            git fetch --no-tags --depth=1 --filter=blob:none origin "$revision"
+            [[ "$(git rev-parse "$revision:metadata/jp/integrated.json")" == "$(git rev-parse "$GITHUB_SHA:metadata/jp/integrated.json")" ]] || { echo 'Integrated inventory differs from the existing version'; exit 1; }
+          fi
+          if [[ "$mode" == published ]]; then
+            release_id="$(jq -er .id "$RUNNER_TEMP/release-plan.json")"
+            gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/existing-release.json"
+            gh release download "$tag" --pattern manifest.json --output "$RUNNER_TEMP/existing-manifest.json"
+            [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)" == "$revision" ]]
+            python3 scripts/integrated-release.py verify metadata/jp/current.json "$RUNNER_TEMP/existing-manifest.json" "$RUNNER_TEMP/existing-release.json" "$GITHUB_REPOSITORY"
+            jq '.delta.base' "$RUNNER_TEMP/existing-manifest.json" > "$RUNNER_TEMP/delta-base.json"
+            if [[ "$TEST_REBUILD" != true && ( "$GITHUB_EVENT_NAME" == push || -n "$EXPECTED_VERSION" ) ]]; then
+              echo ready=false >> "$GITHUB_OUTPUT"
+              echo "Reused existing release: $tag" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo ready=true >> "$GITHUB_OUTPUT"
+            fi
+          else
+            # 下書き再開時も対象版を変えない。
+            if [[ "$mode" == draft ]]; then
+              gh api "repos/$GITHUB_REPOSITORY/contents/metadata/jp/current.json?ref=$revision" --jq .content | base64 --decode > "$RUNNER_TEMP/draft-current.json"
+              [[ "$(jq -er .buildId "$RUNNER_TEMP/draft-current.json")" == "$(jq -er .buildId metadata/jp/current.json)" ]] || { echo 'Existing draft belongs to another build'; exit 1; }
+            fi
+            resolve_integrated_zip_base "$GITHUB_REPOSITORY" metadata/jp/current.json "$RUNNER_TEMP/delta-base.json" false >> "$GITHUB_OUTPUT"
+          fi
       - name: Package and verify full and delta folder ZIPs
         if: steps.gate.outputs.ready == 'true'
         id: package
+        env:
+          TAG: ${{ steps.gate.outputs.tag }}
+          REVISION: ${{ steps.gate.outputs.revision }}
         run: |
           set -euo pipefail
-          version_code="$(node -p 'JSON.parse(require("fs").readFileSync("metadata/jp/current.json","utf8")).versionCode')"
-          tag="integrated-jp-$version_code-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
           output="$RUNNER_TEMP/integrated-zips"
           git sparse-checkout add '/jp/Integrated-data/' '/metadata/jp/integrated.json'
           source scripts/integrated-zip-ci.sh
-          package_integrated_zips . "$output" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$tag" "$RUNNER_TEMP/delta-base.json"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          package_integrated_zips . "$output" "$REVISION" "$GITHUB_REPOSITORY" "$TAG" "$RUNNER_TEMP/delta-base.json"
           echo "output=$output" >> "$GITHUB_OUTPUT"
-      - name: Upload verified draft and promote complete release
-        if: steps.gate.outputs.ready == 'true'
+      - name: Verify rebuild against the existing published release
+        if: steps.gate.outputs.ready == 'true' && steps.gate.outputs.mode == 'published'
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.package.outputs.tag }}
           OUTPUT: ${{ steps.package.outputs.output }}
         run: |
           set -euo pipefail
-          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "JP Integrated-data $TAG" --notes 'Verified full and incremental folder archives. Read manifest.json for the base build and SHA256.'
-          gh release upload "$TAG" "$OUTPUT"/*.zip "$OUTPUT"/*.json
+          python3 scripts/integrated-release.py verify metadata/jp/current.json "$RUNNER_TEMP/existing-manifest.json" "$RUNNER_TEMP/existing-release.json" "$GITHUB_REPOSITORY" --output "$OUTPUT"
+          echo 'Rebuilt ZIPs and manifest match the existing release. No duplicate publication.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload verified draft and promote complete release
+        if: steps.gate.outputs.ready == 'true' && steps.gate.outputs.mode != 'published'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.gate.outputs.tag }}
+          MODE: ${{ steps.gate.outputs.mode }}
+          REVISION: ${{ steps.gate.outputs.revision }}
+          OUTPUT: ${{ steps.package.outputs.output }}
+        run: |
+          set -euo pipefail
+          # 作成途中に残ったtagも別commitへ付け替えない。
+          if ref="$(git ls-remote --exit-code --refs origin "refs/tags/$TAG")"; then
+            [[ "${ref%%$'\t'*}" == "$REVISION" ]] || { echo 'Release tag already points to a different commit'; exit 1; }
+          elif [[ "$?" != 2 ]]; then
+            echo 'Cannot verify release tag'; exit 1
+          fi
+          if [[ "$MODE" == new ]]; then
+            gh release create "$TAG" --draft --target "$REVISION" --title "JP Integrated-data $TAG" --notes 'Verified full and incremental folder archives. Read manifest.json for the base build and SHA256.'
+          fi
           release_id="$(gh release view "$TAG" --json databaseId --jq .databaseId)"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/draft-release.json"
+          jq -e --arg rev "$REVISION" --arg tag "$TAG" '.draft and .tag_name == $tag and .target_commitish == $rev' "$RUNNER_TEMP/draft-release.json" >/dev/null
+          # 下書きの再試行のみ置換可能。公開済みのファイルを上書きしない。
+          gh release upload "$TAG" "$OUTPUT"/*.zip "$OUTPUT"/*.json --clobber
           gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/uploaded-release.json"
           RELEASE_JSON="$RUNNER_TEMP/uploaded-release.json" node --input-type=module <<'JS'
           import fs from 'node:fs';
           import {createHash} from 'node:crypto';
           const release=JSON.parse(fs.readFileSync(process.env.RELEASE_JSON,'utf8'));
-          for(const name of fs.readdirSync(process.env.OUTPUT)){
+          const names=fs.readdirSync(process.env.OUTPUT);
+          if(!release.draft||release.tag_name!==process.env.TAG||release.target_commitish!==process.env.REVISION
+            ||release.assets.length!==names.length||new Set(release.assets.map(a=>a.name)).size!==names.length
+            ||release.assets.some(a=>!names.includes(a.name)))throw Error('Draft release inventory mismatch');
+          for(const name of names){
             const file=process.env.OUTPUT+'/'+name,hash=createHash('sha256');let size=0;
             for await(const bytes of fs.createReadStream(file)){size+=bytes.length;hash.update(bytes);}
             const asset=release.assets.find(asset=>asset.name===name);
@@ -107,5 +167,6 @@ jobs:
             exit 1
           fi
           gh release edit "$TAG" --draft=false --latest
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" == "$REVISION" ]]
           echo "Manifest: https://github.com/$GITHUB_REPOSITORY/releases/latest/download/manifest.json" >> "$GITHUB_STEP_SUMMARY"
           echo "Music: https://github.com/$GITHUB_REPOSITORY/releases/latest/download/music.zip" >> "$GITHUB_STEP_SUMMARY"
