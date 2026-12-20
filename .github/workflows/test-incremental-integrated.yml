@@ -1,0 +1,46 @@
+name: Benchmark incremental integrated asset build
+on:
+  push:
+    branches: [integration/explorer-fast-publication]
+    paths: ['scripts/integrated-data.mjs','scripts/test-integrated-incremental.mjs','.github/workflows/test-incremental-integrated.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'sinsuirakv0/KBC-rakv0-assets' && github.ref == 'refs/heads/integration/explorer-fast-publication'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/
+            /metadata/jp/current.json
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18.0'
+      - name: Test incremental semantics and corruption rejection
+        run: node scripts/test-integrated-incremental.mjs
+      - name: Load the actual current dataset
+        run: |
+          set -euo pipefail
+          code="$(jq -er .versionCode metadata/jp/current.json)"
+          generated="$(jq -er .generatedPath metadata/jp/current.json)"
+          git sparse-checkout add "/jp/Local/$code/" '/jp/server/' '/jp/Integrated-data/' '/overrides/' '/metadata/' "/$generated/"
+          node scripts/integrated-data.mjs verify .
+      - name: Measure full and incremental build with identical input
+        run: |
+          set -euo pipefail
+          cp metadata/jp/integrated.json "$RUNNER_TEMP/integrated-original.json"
+          echo 'FULL BUILD'
+          time node scripts/integrated-data.mjs build .
+          cmp metadata/jp/integrated.json "$RUNNER_TEMP/integrated-original.json"
+          git diff --exit-code -- jp/Integrated-data metadata/jp/integrated.json
+          echo 'INCREMENTAL BUILD'
+          time node scripts/integrated-data.mjs build . --incremental
+          cmp metadata/jp/integrated.json "$RUNNER_TEMP/integrated-original.json"
+          git diff --exit-code -- jp/Integrated-data metadata/jp/integrated.json
+          node scripts/integrated-data.mjs verify .

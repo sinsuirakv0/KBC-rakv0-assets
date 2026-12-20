@@ -4,9 +4,9 @@ import path from 'node:path';
 import {files,hashFile,parallel,readJson,within,writeJson} from './lib/data-files.mjs';
 
 const [mode,argument,option]=process.argv.slice(2),root=path.resolve(argument);
-const additionsOnly=option==='--additions-only';
-if(!['build','verify'].includes(mode)||(option&&(mode!=='build'||!additionsOnly)))
-  throw Error('Usage: integrated-data.mjs build|verify <assets> [--additions-only]');
+const additionsOnly=option==='--additions-only',incremental=option==='--incremental';
+if(!['build','verify'].includes(mode)||(option&&(mode!=='build'||(!additionsOnly&&!incremental))))
+  throw Error('Usage: integrated-data.mjs build|verify <assets> [--additions-only|--incremental]');
 const current=await readJson(within(root,'metadata/jp/current.json'));
 const generated=within(root,current.generatedPath);
 const manifest=await readJson(within(generated,'manifest.json'));
@@ -33,6 +33,9 @@ if(manifest.artifacts['indexes/historical.json']){
   }
 }
 const entries=[...selected].sort(([a],[b])=>a<b?-1:a>b?1:0);
+for(const [name] of entries){
+  if(name.includes('\\')||name.split('/').some(part=>!part||part==='.'||part==='..'))throw Error('Invalid integrated path: '+name);
+}
 const target=within(root,'jp/Integrated-data');
 const metadata=within(root,'metadata/jp/integrated.json');
 if(mode==='build'){
@@ -43,7 +46,8 @@ if(mode==='build'){
     const actual=await hashFile(within(baseline,name));
     if(actual.size!==expected.size||actual.sha256!==expected.sha256)throw Error('Music baseline changed: '+name);
   });
-  let stage=target, additions=entries;
+  let stage=target, additions=entries, removed=[], reused=[];
+  let reuseExisting=false;
   if(additionsOnly){
     const before=await readJson(metadata);
     if(['versionCode','versionName','datasetId'].some(key=>before.header[key]!==current[key]))
@@ -63,6 +67,43 @@ if(mode==='build'){
     });
   }else{
     stage=within(root,'.kbc-integrated');await mkdir(stage);
+    if(incremental){
+      // The inventory describes an earlier verified checkout. Only retain files
+      // whose bytes still match the new selected inventory; source paths can change.
+      const before=await readJson(metadata);
+      if(before.schemaVersion!==1||before.path!=='jp/Integrated-data'||!before.files||Array.isArray(before.files))
+        throw Error('Invalid incremental baseline');
+      const oldNames=Object.keys(before.files).sort(),oldSet=new Set(oldNames),oldDirs=new Set();
+      if((await files(target)).join('\n')!==oldNames.join('\n'))throw Error('Incomplete incremental baseline');
+      for(const name of oldNames){
+        within(target,name);
+        let dir=path.posix.dirname(name);
+        while(dir!=='.'){oldDirs.add(dir);dir=path.posix.dirname(dir);}
+      }
+      // A file/directory transition needs the original full, staged rebuild.
+      const conflicts=entries.some(([name])=>{
+        if(oldDirs.has(name))return true;
+        let dir=path.posix.dirname(name);
+        while(dir!=='.'){if(oldSet.has(dir))return true;dir=path.posix.dirname(dir);}
+        return false;
+      });
+      if(!conflicts){
+        reuseExisting=true;
+        removed=oldNames.filter(name=>!selected.has(name));
+        for(const [name,file] of entries){
+          const old=Object.hasOwn(before.files,name)&&before.files[name];
+          if(old&&old.size===file.size&&old.sha256===file.sha256)reused.push([name,file]);
+        }
+        const reusedNames=new Set(reused.map(([name])=>name));
+        additions=entries.filter(([name])=>!reusedNames.has(name));
+        // Independently verify the new source, even when the integrated file's
+        // contents are identical. The final inventory walk also verifies all targets.
+        await parallel(reused,async([name,file])=>{
+          const actual=await hashFile(within(root,file.path));
+          if(actual.size!==file.size||actual.sha256!==file.sha256)throw Error('Reused source differs: '+name);
+        });
+      }
+    }
   }
   await parallel(additions,async([name,file])=>{
     const destination=within(stage,name);await mkdir(path.dirname(destination),{recursive:true});
@@ -71,7 +112,18 @@ if(mode==='build'){
     if(actual.size!==file.size||actual.sha256!==file.sha256)throw Error('Integrated copy differs: '+name);
   });
   // 公開前の候補checkout内でだけ置換する。外部への確定はGitの1コミット。
-  if(!additionsOnly){await rm(target,{recursive:true,force:true});await rename(stage,target);}
+  if(reuseExisting){
+    // Changed bytes have passed their digest checks before touching the target.
+    // This worktree is private to the job; publication remains a single Git commit.
+    for(const name of removed)await rm(within(target,name));
+    await parallel(additions,async([name])=>{
+      const destination=within(target,name);await mkdir(path.dirname(destination),{recursive:true});
+      await rename(within(stage,name),destination);
+    });
+    await rm(stage,{recursive:true,force:true});
+  }else if(!additionsOnly){await rm(target,{recursive:true,force:true});await rename(stage,target);}
+  console.log(JSON.stringify({integratedBuildMode:reuseExisting?'incremental':additionsOnly?'additions-only':'full',
+    reused:reused.length,copied:additions.length,removed:removed.length}));
   await writeJson(metadata,{schemaVersion:1,path:'jp/Integrated-data',header:index.header,files:Object.fromEntries(entries.map(([name,file])=>[name,
     {size:file.size,sha256:file.sha256,sourcePath:file.path,sourceKind:file.sourceKind,...(sources.has(name)?{provenance:sources.get(name)}:{})}]))});
 }
@@ -88,3 +140,4 @@ await parallel(entries,async([name,file])=>{
 console.log(JSON.stringify({integratedVerified:true,versionCode:current.versionCode,buildId:current.buildId,files:selected.size,
   historicalFiles:sources.size,musicFiles:entries.filter(([name])=>name.startsWith('music/')).length,
   folders:[...new Set(entries.map(([name])=>name.split('/')[0]))]}));
+
