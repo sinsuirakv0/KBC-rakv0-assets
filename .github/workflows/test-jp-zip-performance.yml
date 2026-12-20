@@ -1,0 +1,61 @@
+name: Benchmark verified JP ZIP packaging
+on:
+  push:
+    branches: [integration/jp-phase4-zip]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /jp/Integrated-data/
+            /metadata/jp/
+            /scripts/
+          persist-credentials: false
+      - name: Resolve published version and prepare old packager
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '[.[] | select(.tagName | startswith("integrated-jp-"))][0].tagName')"
+          gh release download "$tag" --pattern manifest.json --output "$RUNNER_TEMP/published.json"
+          jq -e --slurpfile current metadata/jp/current.json '.header.buildId == $current[0].buildId' "$RUNNER_TEMP/published.json"
+          jq '.delta.base' "$RUNNER_TEMP/published.json" > "$RUNNER_TEMP/base.json"
+          git fetch --depth=1 --filter=blob:none origin main
+          git show FETCH_HEAD:scripts/package-integrated.py > "$RUNNER_TEMP/baseline.py"
+          if jq -e '. != null' "$RUNNER_TEMP/base.json" >/dev/null; then
+            rev="$(jq -er .revision "$RUNNER_TEMP/base.json")"
+            git fetch --depth=1 --filter=blob:none origin "$rev"
+            git show "$rev:metadata/jp/integrated.json" > "$RUNNER_TEMP/base-inventory.json"
+          fi
+      - name: Baseline ZIP generation and full verification
+        run: |
+          set -euo pipefail
+          args=()
+          if jq -e '. != null' "$RUNNER_TEMP/base.json" >/dev/null; then args=(--base "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/base-inventory.json"); fi
+          time python3 "$RUNNER_TEMP/baseline.py" . "$RUNNER_TEMP/old" "$(jq -er .revision "$RUNNER_TEMP/published.json")" "$GITHUB_REPOSITORY" "$(jq -er .tag "$RUNNER_TEMP/published.json")" "${args[@]}"
+      - name: Process ZIP generation and full verification
+        run: |
+          set -euo pipefail
+          args=()
+          if jq -e '. != null' "$RUNNER_TEMP/base.json" >/dev/null; then args=(--base "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/base-inventory.json"); fi
+          time python3 scripts/package-integrated.py . "$RUNNER_TEMP/new" "$(jq -er .revision "$RUNNER_TEMP/published.json")" "$GITHUB_REPOSITORY" "$(jq -er .tag "$RUNNER_TEMP/published.json")" "${args[@]}"
+      - name: Compare every result byte for byte and against published ZIP hashes
+        run: |
+          set -euo pipefail
+          diff -qr "$RUNNER_TEMP/old" "$RUNNER_TEMP/new"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])
+          a=json.loads((root/'published.json').read_text())
+          b=json.loads((root/'new/manifest.json').read_text())
+          assert a==b, 'Recreated manifest differs from existing release'
+          print('All archive hashes, manifests and historical index match the production release')
+          PY
