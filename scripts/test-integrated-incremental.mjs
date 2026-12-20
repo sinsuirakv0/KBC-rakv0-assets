@@ -63,5 +63,13 @@ try{
   await version(4,{'Data/same.csv':'file','Data/new.csv':'new'});
   assert.match(run('build','--incremental'),/"integratedBuildMode":"full"/);
   run('verify');
+  // Exercise empty, exact-threshold and streaming-size assets.
+  await version(5,{'Data/empty':'','Data/limit':'x'.repeat(1048576),'Data/large':'y'.repeat(1048577)});
+  run('build','--incremental');
+  run('verify');
+  await put(target+'Data/empty','x');
+  run('verify',undefined,false);
+  await put(target+'Data/empty','');
+  run('verify');
   console.log('Incremental build: exact ledger equivalence, unchanged inode, changed/added/removed files, corruption rejection and path transitions passed');
 }finally{await rm(root,{recursive:true,force:true});}

@@ -1,7 +1,31 @@
-import {constants} from 'node:fs';
+import {constants,closeSync,fstatSync,openSync,readSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 import {copyFile,mkdir,rename,rm} from 'node:fs/promises';
 import path from 'node:path';
 import {files,hashFile,parallel,readJson,within,writeJson} from './lib/data-files.mjs';
+
+// Most assets are small. A bounded read avoids creating tens of thousands of
+// streams while still comparing the actual byte count and full SHA-256 digest.
+// Large files retain the original streaming path.
+async function hashEntry(file,expectedSize){
+  if(process.env.KBC_INTEGRATED_STREAM_HASH==='1'||!Number.isSafeInteger(expectedSize)||expectedSize<0||expectedSize>1048576)
+    return hashFile(file);
+  const fd=openSync(file,'r');
+  try{
+    const info=fstatSync(fd);
+    if(!info.isFile())throw Error('Nonregular asset: '+file);
+    if(info.size!==expectedSize)return {size:info.size,sha256:''};
+    const bytes=Buffer.allocUnsafe(expectedSize);
+    let offset=0;
+    while(offset<expectedSize){
+      const count=readSync(fd,bytes,offset,expectedSize-offset,null);
+      if(!count)return {size:offset,sha256:''};
+      offset+=count;
+    }
+    if(readSync(fd,Buffer.allocUnsafe(1),0,1,null))return {size:offset+1,sha256:''};
+    return {size:offset,sha256:createHash('sha256').update(bytes).digest('hex')};
+  }finally{closeSync(fd);}
+}
 
 const [mode,argument,option]=process.argv.slice(2),root=path.resolve(argument);
 const additionsOnly=option==='--additions-only',incremental=option==='--incremental';
@@ -43,7 +67,7 @@ if(mode==='build'){
   const baseline=within(root,'overrides/jp/music');
   if((await files(baseline)).join('\n')!==Object.keys(music.files).sort().join('\n'))throw Error('Music baseline inventory differs');
   await parallel(Object.entries(music.files),async([name,expected])=>{
-    const actual=await hashFile(within(baseline,name));
+    const actual=await hashEntry(within(baseline,name),expected.size);
     if(actual.size!==expected.size||actual.sha256!==expected.sha256)throw Error('Music baseline changed: '+name);
   });
   let stage=target, additions=entries, removed=[], reused=[];
@@ -55,14 +79,14 @@ if(mode==='build'){
     if((await files(target)).join('\n')!==Object.keys(before.files).sort().join('\n'))
       throw Error('Historical restoration requires a complete integrated baseline');
     await parallel(Object.entries(before.files),async([name,entry])=>{
-      const after=selected.get(name),actual=await hashFile(within(target,name));
+      const after=selected.get(name),actual=await hashEntry(within(target,name),entry.size);
       if(after?.sha256!==entry.sha256||after.size!==entry.size||actual.sha256!==entry.sha256||actual.size!==entry.size)
         throw Error('Historical restoration would change or remove: '+name);
     });
     additions=entries.filter(([name])=>!Object.hasOwn(before.files,name));
     if(additions.some(([name])=>!sources.has(name)))throw Error('Addition without historical provenance');
     await parallel(additions,async([name,file])=>{
-      const actual=await hashFile(within(root,file.path));
+      const actual=await hashEntry(within(root,file.path),file.size);
       if(actual.size!==file.size||actual.sha256!==file.sha256)throw Error('Historical source differs: '+name);
     });
   }else{
@@ -99,7 +123,7 @@ if(mode==='build'){
         // Independently verify the new source, even when the integrated file's
         // contents are identical. The final inventory walk also verifies all targets.
         await parallel(reused,async([name,file])=>{
-          const actual=await hashFile(within(root,file.path));
+          const actual=await hashEntry(within(root,file.path),file.size);
           if(actual.size!==file.size||actual.sha256!==file.sha256)throw Error('Reused source differs: '+name);
         });
       }
@@ -108,7 +132,7 @@ if(mode==='build'){
   await parallel(additions,async([name,file])=>{
     const destination=within(stage,name);await mkdir(path.dirname(destination),{recursive:true});
     await copyFile(within(root,file.path),destination,constants.COPYFILE_EXCL);
-    const actual=await hashFile(destination);
+    const actual=await hashEntry(destination,file.size);
     if(actual.size!==file.size||actual.sha256!==file.sha256)throw Error('Integrated copy differs: '+name);
   });
   // 公開前の候補checkout内でだけ置換する。外部への確定はGitの1コミット。
@@ -132,7 +156,7 @@ if(integrated.header.buildId!==current.buildId||integrated.header.datasetId!==cu
 if(Object.keys(integrated.files).length!==selected.size)throw Error('Integrated ledger count differs');
 if((await files(target)).join('\n')!==entries.map(([name])=>name).join('\n'))throw Error('Unexpected or missing integrated files');
 await parallel(entries,async([name,file])=>{
-  const actual=await hashFile(within(target,name)),entry=integrated.files[name];
+  const actual=await hashEntry(within(target,name),file.size),entry=integrated.files[name];
   if(!entry||entry.sourcePath!==file.path||entry.sourceKind!==file.sourceKind||
     actual.size!==file.size||actual.sha256!==file.sha256||entry.size!==file.size||entry.sha256!==file.sha256||
     JSON.stringify(entry.provenance)!==JSON.stringify(sources.get(name)))throw Error('Integrated integrity mismatch: '+name);

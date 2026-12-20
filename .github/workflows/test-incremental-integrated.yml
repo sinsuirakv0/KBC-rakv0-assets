@@ -23,7 +23,9 @@ jobs:
         with:
           node-version: '22.18.0'
       - name: Test incremental semantics and corruption rejection
-        run: node scripts/test-integrated-incremental.mjs
+        run: |
+          node scripts/test-integrated-incremental.mjs
+          KBC_INTEGRATED_STREAM_HASH=1 node scripts/test-integrated-incremental.mjs
       - name: Load the actual current dataset
         run: |
           set -euo pipefail
@@ -31,15 +33,19 @@ jobs:
           generated="$(jq -er .generatedPath metadata/jp/current.json)"
           git sparse-checkout add "/jp/Local/$code/" '/jp/server/' '/jp/Integrated-data/' '/overrides/' '/metadata/' "/$generated/"
           node scripts/integrated-data.mjs verify .
-      - name: Measure full and incremental build with identical input
+      - name: Measure streaming and bounded-read verification with identical input
         run: |
           set -euo pipefail
           cp metadata/jp/integrated.json "$RUNNER_TEMP/integrated-original.json"
-          echo 'FULL BUILD'
-          time node scripts/integrated-data.mjs build .
+          echo 'STREAMING VERIFY'
+          time env KBC_INTEGRATED_STREAM_HASH=1 node scripts/integrated-data.mjs verify .
+          echo 'BOUNDED READ VERIFY'
+          time node scripts/integrated-data.mjs verify .
+          echo 'STREAMING INCREMENTAL BUILD'
+          time env KBC_INTEGRATED_STREAM_HASH=1 node scripts/integrated-data.mjs build . --incremental
           cmp metadata/jp/integrated.json "$RUNNER_TEMP/integrated-original.json"
           git diff --exit-code -- jp/Integrated-data metadata/jp/integrated.json
-          echo 'INCREMENTAL BUILD'
+          echo 'BOUNDED READ INCREMENTAL BUILD'
           time node scripts/integrated-data.mjs build . --incremental
           cmp metadata/jp/integrated.json "$RUNNER_TEMP/integrated-original.json"
           git diff --exit-code -- jp/Integrated-data metadata/jp/integrated.json
