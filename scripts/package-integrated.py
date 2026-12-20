@@ -1,10 +1,11 @@
 ﻿import argparse
 import hashlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import os
 import json
 import pathlib
 import zipfile
+import time
 
 
 STORED_EXTENSIONS = {".ogg", ".caf", ".mp3", ".png", ".jpg", ".pack", ".list"}
@@ -20,13 +21,28 @@ def file_hash(path):
 
 
 def verify_files(root, entries):
-    actual = sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+    # Walk each directory once, refusing symlinks and special files before
+    # reading ordinary files. No per-file resolve (which repeats ancestor I/O).
+    actual = []
+    pending = [(root, "")]
+    while pending:
+        directory, prefix = pending.pop()
+        with os.scandir(directory) as children:
+            for child in children:
+                name = prefix + child.name
+                if child.is_symlink():
+                    raise ValueError(f"Unsafe integrated path: {name}")
+                if child.is_dir(follow_symlinks=False):
+                    pending.append((child.path, name + "/"))
+                elif child.is_file(follow_symlinks=False):
+                    actual.append(name)
+                else:
+                    raise ValueError(f"Unsafe integrated path: {name}")
+    actual.sort()
     if actual != sorted(entries):
         raise ValueError("Integrated files differ from manifest")
     for name in actual:
         path = root / name
-        if path.is_symlink() or not path.resolve().is_relative_to(root):
-            raise ValueError(f"Unsafe integrated path: {name}")
         entry = entries[name]
         if path.stat().st_size != entry["size"] or file_hash(path) != entry["sha256"]:
             raise ValueError(f"Corrupt integrated file: {name}")
@@ -47,40 +63,48 @@ def partition(document, historical):
     }}
 
 
+def package_group(task):
+    root, output, group, group_names, uncompressed_size, release_url, prefix = task
+    archive_path = output / f"{prefix}{group}.zip"
+    with zipfile.ZipFile(archive_path, "w", allowZip64=True) as archive:
+        for name in group_names:
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.external_attr = 0o100644 << 16
+            suffix = pathlib.PurePosixPath(name).suffix.lower()
+            info.compress_type = zipfile.ZIP_STORED if suffix in STORED_EXTENSIONS else zipfile.ZIP_DEFLATED
+            with (root / name).open("rb") as source, archive.open(info, "w", force_zip64=True) as target:
+                while chunk := source.read(1024 * 1024):
+                    target.write(chunk)
+    with zipfile.ZipFile(archive_path) as archive:
+        if archive.namelist() != group_names or archive.testzip() is not None:
+            raise ValueError(f"ZIP validation failed: {archive_path.name}")
+    size = archive_path.stat().st_size
+    if size >= 1_900_000_000:
+        raise ValueError(f"Release asset exceeds size limit: {archive_path.name}")
+    return group, {
+        "file": archive_path.name,
+        "size": size,
+        "sha256": file_hash(archive_path),
+        "fileCount": len(group_names),
+        "uncompressedSize": uncompressed_size,
+        "url": f"{release_url}/{archive_path.name}",
+    }
+
+
 def package_folders(root, output, groups, entries, release_url, prefix=""):
-    # Each archive owns a disjoint output path. Execute the expensive compression and
-    # CRC checks concurrently, but keep the original ordered manifest and ZIP entries.
-    def package_group(item):
-        group, group_names = item
-        archive_path = output / f"{prefix}{group}.zip"
-        with zipfile.ZipFile(archive_path, "w", allowZip64=True) as archive:
-            for name in group_names:
-                info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-                info.external_attr = 0o100644 << 16
-                suffix = pathlib.PurePosixPath(name).suffix.lower()
-                info.compress_type = zipfile.ZIP_STORED if suffix in STORED_EXTENSIONS else zipfile.ZIP_DEFLATED
-                with (root / name).open("rb") as source, archive.open(info, "w", force_zip64=True) as target:
-                    while chunk := source.read(1024 * 1024):
-                        target.write(chunk)
-        with zipfile.ZipFile(archive_path) as archive:
-            if archive.namelist() != group_names or archive.testzip() is not None:
-                raise ValueError(f"ZIP validation failed: {archive_path.name}")
-        size = archive_path.stat().st_size
-        if size >= 1_900_000_000:
-            raise ValueError(f"Release asset exceeds size limit: {archive_path.name}")
-        return group, {
-            "file": archive_path.name,
-            "size": size,
-            "sha256": file_hash(archive_path),
-            "fileCount": len(group_names),
-            "uncompressedSize": sum(entries[name]["size"] for name in group_names),
-            "url": f"{release_url}/{archive_path.name}",
-        }
     if not groups:
         return {}
-    workers = min(4, os.cpu_count() or 1, len(groups))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return dict(pool.map(package_group, groups.items()))
+    # Separate processes avoid contention on Python object allocation and the GIL.
+    # map preserves group order, and each ZIP has exactly one writer.
+    tasks = [(root, output, group, names, sum(entries[name]["size"] for name in names),
+              release_url, prefix) for group, names in groups.items()]
+    workers = min(4, os.cpu_count() or 1, len(tasks))
+    mode = os.environ.get("KBC_ZIP_EXECUTOR", "process")
+    if mode not in {"thread", "process"}:
+        raise ValueError("Invalid KBC_ZIP_EXECUTOR")
+    executor = ProcessPoolExecutor if mode == "process" else ThreadPoolExecutor
+    with executor(max_workers=workers) as pool:
+        return dict(pool.map(package_group, tasks))
 
 
 def build_delta(root, output, integrated, groups, release_url, base_release, base_inventory, prefix="delta-"):
@@ -128,7 +152,9 @@ def main():
 
     root = (args.root / "jp/Integrated-data").resolve()
     entries = integrated["files"]
+    started = time.monotonic()
     names = verify_files(root, entries)
+    print(f"ZIP source verification: {time.monotonic()-started:.3f}s", flush=True)
     active = partition(integrated, False)
     historical = partition(integrated, True)
     groups = group_files(sorted(active["files"]))
@@ -182,3 +208,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
