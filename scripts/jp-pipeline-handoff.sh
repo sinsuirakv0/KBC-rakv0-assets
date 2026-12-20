@@ -14,7 +14,7 @@ pipeline_ref() {
   pipeline_stage "$1"
   printf 'refs/heads/jp-pipeline-%s\n' "$1"
 }
-pipeline_write() {
+pipeline_prepare() {
   local repo="$1" stage="$2" revision="$3" current="$4" ref old line blob tree commit build
   local -a parents=(-p "$revision")
   pipeline_identity
@@ -22,10 +22,16 @@ pipeline_write() {
   [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
   [[ "$(jq -er 'select(.status=="verified" and .sourceRegion=="jp") | .versionName' "$current")" == "$EXPECTED_VERSION" ]]
   build="$(jq -er '.buildId | select(test("^jp-[0-9]+-[a-f0-9]{16}-[a-f0-9]{16}$"))' "$current")"
-  if line="$(timeout 20 git -C "$repo" ls-remote --exit-code --refs origin "$ref")"; then
+  # A first-time or failed prefetch uses the original remote lookup.
+  # A stale prefetch cannot overwrite a concurrent receipt: pushes are non-force.
+  if [[ "$stage" == candidate && "${PIPELINE_USE_PREFETCHED_CANDIDATE:-false}" == true ]] &&
+     old="$(git -C "$repo" rev-parse --verify refs/kbc-pipeline/base/candidate 2>/dev/null)"; then
+    [[ "$old" =~ ^[a-f0-9]{40}$ ]]
+    parents=(-p "$old" -p "$revision")
+  elif line="$(timeout 20 git -C "$repo" ls-remote --exit-code --refs origin "$ref")"; then
     old="${line%%$'\t'*}"
     [[ "$old" =~ ^[a-f0-9]{40}$ ]]
-    git -C "$repo" fetch --no-tags --depth=1 --filter=blob:none origin "$old"
+    git -C "$repo" fetch --no-tags --depth=1 --filter=blob:none origin "$old" >&2
     parents=(-p "$old" -p "$revision")
   elif [[ "$?" == 2 ]]; then
     old=''
@@ -39,6 +45,12 @@ pipeline_write() {
   tree="$(printf '100644 blob %s\tready.json\n' "$blob" | git -C "$repo" mktree)"
   commit="$(git -C "$repo" -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
     commit-tree "$tree" "${parents[@]}" -m "JP pipeline $stage $UPDATE_ID")"
+  printf '%s\n' "$commit"
+}
+pipeline_write() {
+  local repo="$1" stage="$2" revision="$3" current="$4" commit ref
+  commit="$(pipeline_prepare "$repo" "$stage" "$revision" "$current")"
+  ref="$(pipeline_ref "$stage")"
   git -C "$repo" push origin "$commit:$ref"
 }
 pipeline_match() {
@@ -86,3 +98,4 @@ pipeline_wait_main() {
   echo 'Verified candidate was not promoted to main' >&2
   return 1
 }
+
