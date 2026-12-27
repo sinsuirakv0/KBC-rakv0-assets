@@ -160,8 +160,6 @@ jobs:
             must(String(app.id)===appId&&sameOwner(app.owner)&&(!Object.hasOwn(app,'public')||app.public===false)&&
               (!Object.hasOwn(app,'installations_count')||app.installations_count===1)&&app.slug===APP_SLUG&&exactPerms(app.permissions)&&
               Array.isArray(app.events)&&app.events.length===0,'APP_SCOPE_INVALID');
-            const bot=await request('GET','/users/'+encodeURIComponent(app.slug+'[bot]'),null,null,200,'BOT');
-            must(String(bot.id)===botId&&bot.type==='Bot'&&bot.login===app.slug+'[bot]','BOT_ACTOR_INVALID');
             const installation=await request('GET','/app/installations/'+installId,jwt,null,200,'INSTALLATION');
             must(String(installation.id)===installId&&String(installation.app_id)===appId&&sameOwner(installation.account)&&
               installation.target_type==='User'&&installation.repository_selection==='selected'&&installation.suspended_at===null&&
@@ -177,6 +175,8 @@ jobs:
               const repos=await request('GET','/installation/repositories?per_page=2',token,null,200,'REPOSITORIES');
               must(repos.total_count===1&&Array.isArray(repos.repositories)&&repos.repositories.length===1&&repos.repositories[0].id===REPO_ID&&
                 repos.repositories[0].full_name===REPO&&repos.repositories[0].private===false,'TARGET_SCOPE_INVALID');
+              const bot=await request('GET','/users/'+encodeURIComponent(app.slug+'[bot]'),token,null,200,'BOT');
+              must(String(bot.id)===botId&&bot.type==='Bot'&&bot.login===app.slug+'[bot]','BOT_ACTOR_INVALID');
               const workflow=await request('GET','/repos/'+REPO+'/actions/workflows/native-analysis.yml',token,null,200,'WORKFLOW');
               must(workflow.id===WORKFLOW_ID&&workflow.path==='.github/workflows/native-analysis.yml'&&workflow.state==='active','WORKFLOW_TARGET_INVALID');
               await request('POST','/repos/'+REPO+'/actions/workflows/'+WORKFLOW_ID+'/dispatches',token,
