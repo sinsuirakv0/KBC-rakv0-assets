@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       check_only:
-        description: Check the handoff without starting analysis or publication
+        description: Read-only verification (must remain enabled during the pilot)
         type: boolean
         default: true
 
@@ -15,46 +15,212 @@ permissions:
   contents: read
 
 jobs:
-  notify:
-    if: github.repository == 'sinsuirakv0/KBC-rakv0-assets' && !github.event.deleted
+  resolve:
+    if: >-
+      github.repository == 'sinsuirakv0/KBC-rakv0-assets' &&
+      github.repository_id == '1303917334' && github.event.repository.private == false &&
+      !github.event.deleted && github.run_attempt == '1' && github.triggering_actor == github.actor &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+        github.actor_id == '239111721' && github.event.sender.type == 'User'))
     runs-on: ubuntu-24.04
     timeout-minutes: 3
+    outputs:
+      notify: ${{ steps.resolve.outputs.notify }}
+      dataset_id: ${{ steps.resolve.outputs.dataset_id }}
     steps:
-      - name: Resolve update and dispatch KBCS
+      - name: Reject diagnostic execution
+        if: runner.debug == '1'
+        run: exit 1
+      - name: Resolve verified dataset change
+        id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
-          KBCS_ACTIONS_TOKEN: ${{ secrets.KBCS_ACTIONS_TOKEN }}
           BEFORE: ${{ github.event.before }}
-          CHECK_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.check_only }}
+          CHECK_ONLY: ${{ inputs.check_only }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF" =~ ^refs/tags/native-prepare-jp-([1-9][0-9]\.[0-9]{1,2}\.[0-9]{1,2})$ ]]; then
-            name=expected_version
-            value="${BASH_REMATCH[1]}"
-          elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
-            if [[ "$GITHUB_EVENT_NAME" == push && "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
-              [[ "$BEFORE" =~ ^[a-f0-9]{40}$ ]]
-              current_id() {
-                gh api "repos/$GITHUB_REPOSITORY/contents/metadata/jp/current.json?ref=$1" \
-                  -H 'Accept: application/vnd.github.raw+json' | jq -er '.datasetId'
-              }
-              previous="$(current_id "$BEFORE")"
-              current="$(current_id "$GITHUB_SHA")"
-              if [[ "$previous" == "$current" ]]; then
-                echo 'The published APK dataset did not change.' >> "$GITHUB_STEP_SUMMARY"
-                exit 0
-              fi
-            fi
-            name=assets_commit
-            value="$GITHUB_SHA"
-          else
-            echo 'Expected main or a JP preparation tag' >&2
-            exit 1
+            echo 'Preparation tag recorded. Waiting for the verified assets-main publication.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
-          : "${KBCS_ACTIONS_TOKEN:?Missing KBCS Actions dispatch token}"
-          jq -n --arg name "$name" --arg value "$value" --argjson check "${CHECK_ONLY:-false}" \
-            '{ref: "main", inputs: {($name): $value, check_only: $check, publish_reference: true}}' \
-            | GH_TOKEN="$KBCS_ACTIONS_TOKEN" gh api --method POST repos/sinsuirakv0/KBCS/actions/workflows/native-analysis.yml/dispatches --input -
-          printf 'KBCS dispatch accepted: %s=%s.\n' "$name" "$value" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$CHECK_ONLY" == true ]] || { echo 'Only read-only verification is enabled.' >&2; exit 1; }
+          else
+            [[ "$GITHUB_EVENT_NAME" == push && "$BEFORE" =~ ^[a-f0-9]{40}$ ]]
+          fi
+          read_id() {
+            gh api --method GET "repos/sinsuirakv0/KBC-rakv0-assets/contents/metadata/jp/current.json?ref=$1" \
+              -H 'Accept: application/vnd.github.raw+json' 2>/dev/null \
+              | jq -er 'select(.sourceRegion=="jp" and .status=="verified") | .datasetId | select(type=="string" and test("^jp-[0-9]+-[a-f0-9]{16}$"))' 2>/dev/null
+          }
+          if ! current="$(read_id "$GITHUB_SHA")"; then echo 'Invalid JP current metadata.' >&2; exit 1; fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+            if ! previous="$(read_id "$BEFORE")"; then echo 'Invalid JP previous metadata.' >&2; exit 1; fi
+            if [[ "$previous" == "$current" ]]; then
+              echo 'The published APK dataset did not change.' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          printf 'notify=true\ndataset_id=%s\n' "$current" >> "$GITHUB_OUTPUT"
+
+  notify:
+    needs: resolve
+    if: >-
+      needs.resolve.outputs.notify == 'true' &&
+      github.repository == 'sinsuirakv0/KBC-rakv0-assets' &&
+      github.repository_id == '1303917334' && github.event.repository.private == false &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      github.triggering_actor == github.actor &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' &&
+        github.actor_id == '239111721' && github.event.sender.type == 'User'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: kbcs-native-notify-verify
+    steps:
+      - name: Reject diagnostic execution
+        if: runner.debug == '1'
+        run: exit 1
+      - name: Revalidate current assets generation before using App
+        id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_DATASET: ${{ needs.resolve.outputs.dataset_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$EXPECTED_DATASET" =~ ^jp-[0-9]+-[a-f0-9]{16}$ ]]
+          if ! head="$(gh api --method GET repos/sinsuirakv0/KBC-rakv0-assets/git/ref/heads/main --jq .object.sha 2>/dev/null)"; then
+            echo 'Could not verify assets main.' >&2; exit 1
+          fi
+          [[ "$head" =~ ^[a-f0-9]{40}$ ]]
+          read_id() {
+            gh api --method GET "repos/sinsuirakv0/KBC-rakv0-assets/contents/metadata/jp/current.json?ref=$1" \
+              -H 'Accept: application/vnd.github.raw+json' 2>/dev/null \
+              | jq -er 'select(.sourceRegion=="jp" and .status=="verified") | .datasetId | select(type=="string" and test("^jp-[0-9]+-[a-f0-9]{16}$"))' 2>/dev/null
+          }
+          if ! current="$(read_id "$head")"; then echo 'Invalid latest JP metadata.' >&2; exit 1; fi
+          if [[ "$current" != "$EXPECTED_DATASET" ]]; then
+            echo 'A newer JP dataset superseded this notification; no credential used.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          printf 'target_sha=%s\n' "$head" >> "$GITHUB_OUTPUT"
+      - name: Verify App scope, dispatch read-only KBCS handoff, revoke token
+        if: steps.current.outputs.target_sha != ''
+        env:
+          KBCS_NOTIFY_APP_ID: ${{ secrets.KBCS_NOTIFY_APP_ID }}
+          KBCS_NOTIFY_INSTALLATION_ID: ${{ secrets.KBCS_NOTIFY_INSTALLATION_ID }}
+          KBCS_NOTIFY_APP_PRIVATE_KEY: ${{ secrets.KBCS_NOTIFY_APP_PRIVATE_KEY }}
+          KBCS_NOTIFY_BOT_ACTOR_ID: ${{ vars.KBCS_NOTIFY_BOT_ACTOR_ID }}
+          TARGET_SHA: ${{ steps.current.outputs.target_sha }}
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          class SafeError extends Error {}
+          const must=(condition,code)=>{if(!condition)throw new SafeError(code);};
+          const ID=/^[1-9][0-9]{0,19}$/;
+          const SHA=/^[a-f0-9]{40}$/;
+          const APP_SLUG='kbcs-native-notify';
+          const TOKEN=/^[A-Za-z0-9_.~+/-]{20,4096}$/;
+          const OWNER='sinsuirakv0', OWNER_ID=239111721;
+          const SENDER='sinsuirakv0/KBC-rakv0-assets', SENDER_ID='1303917334';
+          const REPO='sinsuirakv0/KBCS', REPO_ID=1426264492, WORKFLOW_ID=408437977;
+          const PERMS={actions:'write',metadata:'read'};
+          const exactPerms=p=>Boolean(p&&typeof p==='object'&&!Array.isArray(p)&&
+            Object.keys(p).sort().join(',')==='actions,metadata'&&p.actions==='write'&&p.metadata==='read');
+          const sameOwner=o=>Boolean(o&&o.id===OWNER_ID&&o.login===OWNER);
+          async function notify({env,event,request,makeJwt,clock=Date.now,log=()=>{}}){
+            must(env.GITHUB_ACTIONS==='true'&&env.GITHUB_REPOSITORY===SENDER&&env.GITHUB_REPOSITORY_ID===SENDER_ID&&
+              event?.repository?.full_name===SENDER&&String(event.repository.id)===SENDER_ID&&event.repository.private===false&&
+              env.GITHUB_REF==='refs/heads/main'&&env.GITHUB_WORKFLOW_REF===SENDER+'/.github/workflows/notify-native-analysis.yml@refs/heads/main'&&
+              ['push','workflow_dispatch'].includes(env.GITHUB_EVENT_NAME)&&env.GITHUB_RUN_ATTEMPT==='1'&&
+              env.RUNNER_ENVIRONMENT==='github-hosted'&&
+              !['RUNNER_DEBUG','ACTIONS_STEP_DEBUG','ACTIONS_RUNNER_DEBUG'].some(n=>['1','true'].includes(String(env[n]||'').toLowerCase()))&&
+              ID.test(env.GITHUB_ACTOR_ID||'')&&String(event.sender?.id)===env.GITHUB_ACTOR_ID&&
+              typeof env.GITHUB_ACTOR==='string'&&env.GITHUB_ACTOR.length>0&&env.GITHUB_TRIGGERING_ACTOR===env.GITHUB_ACTOR&&
+              SHA.test(env.GITHUB_SHA||'')&&SHA.test(env.TARGET_SHA||''),'SENDER_BOUNDARY');
+            if(env.GITHUB_EVENT_NAME==='workflow_dispatch'){
+              must(env.GITHUB_ACTOR_ID===String(OWNER_ID)&&event.sender?.type==='User'&&
+                [true,'true'].includes(event.inputs?.check_only),'MANUAL_VERIFY_OWNER_ONLY');
+            }else{
+              must(event.ref==='refs/heads/main'&&event.after===env.GITHUB_SHA&&event.deleted===false,'PUSH_EVENT_INVALID');
+            }
+            for(const n of ['KBCS_NOTIFY_APP_ID','KBCS_NOTIFY_INSTALLATION_ID','KBCS_NOTIFY_BOT_ACTOR_ID'])
+              must(ID.test(env[n]||''),'NOTIFIER_ID_REQUIRED');
+            must(env.KBCS_NOTIFY_BOT_ACTOR_ID!==String(OWNER_ID)&&
+              typeof env.KBCS_NOTIFY_APP_PRIVATE_KEY==='string'&&env.KBCS_NOTIFY_APP_PRIVATE_KEY.includes('PRIVATE KEY'),'NOTIFIER_CONFIG_INVALID');
+            const appId=env.KBCS_NOTIFY_APP_ID,installId=env.KBCS_NOTIFY_INSTALLATION_ID,botId=env.KBCS_NOTIFY_BOT_ACTOR_ID;
+            let jwt;
+            try{jwt=makeJwt(appId,env.KBCS_NOTIFY_APP_PRIVATE_KEY,clock());}catch{throw new SafeError('NOTIFIER_KEY_INVALID');}
+            finally{delete env.KBCS_NOTIFY_APP_PRIVATE_KEY;}
+            const app=await request('GET','/app',jwt,null,200,'APP');
+            must(String(app.id)===appId&&sameOwner(app.owner)&&(!Object.hasOwn(app,'public')||app.public===false)&&
+              (!Object.hasOwn(app,'installations_count')||app.installations_count===1)&&app.slug===APP_SLUG&&exactPerms(app.permissions)&&
+              Array.isArray(app.events)&&app.events.length===0,'APP_SCOPE_INVALID');
+            const bot=await request('GET','/users/'+encodeURIComponent(app.slug+'[bot]'),null,null,200,'BOT');
+            must(String(bot.id)===botId&&bot.type==='Bot'&&bot.login===app.slug+'[bot]','BOT_ACTOR_INVALID');
+            const installation=await request('GET','/app/installations/'+installId,jwt,null,200,'INSTALLATION');
+            must(String(installation.id)===installId&&String(installation.app_id)===appId&&sameOwner(installation.account)&&
+              installation.target_type==='User'&&installation.repository_selection==='selected'&&installation.suspended_at===null&&
+              exactPerms(installation.permissions),'INSTALLATION_SCOPE_INVALID');
+            let token=null;
+            try{
+              const reply=await request('POST','/app/installations/'+installId+'/access_tokens',jwt,
+                {repository_ids:[REPO_ID],permissions:PERMS},201,'MINT');
+              if(typeof reply.token==='string'&&reply.token.length>0)token=reply.token;
+              const expires=Date.parse(reply.expires_at);
+              must(TOKEN.test(token||'')&&exactPerms(reply.permissions)&&expires>clock()&&expires<=clock()+3660000,'TOKEN_SCOPE_INVALID');
+              jwt=null;
+              const repos=await request('GET','/installation/repositories?per_page=2',token,null,200,'REPOSITORIES');
+              must(repos.total_count===1&&Array.isArray(repos.repositories)&&repos.repositories.length===1&&repos.repositories[0].id===REPO_ID&&
+                repos.repositories[0].full_name===REPO&&repos.repositories[0].private===false,'TARGET_SCOPE_INVALID');
+              const workflow=await request('GET','/repos/'+REPO+'/actions/workflows/native-analysis.yml',token,null,200,'WORKFLOW');
+              must(workflow.id===WORKFLOW_ID&&workflow.path==='.github/workflows/native-analysis.yml'&&workflow.state==='active','WORKFLOW_TARGET_INVALID');
+              await request('POST','/repos/'+REPO+'/actions/workflows/'+WORKFLOW_ID+'/dispatches',token,
+                {ref:'main',inputs:{assets_commit:env.TARGET_SHA,check_only:true,publish_reference:false,force_manual:false}},
+                204,'DISPATCH');
+            } finally{
+              if(token!==null){
+                try{await request('DELETE','/installation/token',token,null,204,'REVOKE');}
+                catch{throw new SafeError('NOTIFIER_REVOKE_FAILED_DO_NOT_RETRY');}
+                finally{token=null;}
+                log('NOTIFIER_TOKEN_REVOKED');
+              }
+            }
+            log('NOTIFIER_VERIFY_DISPATCH_ACCEPTED');
+          }
+          import { sign } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          function makeJwt(id,key,nowMs){
+            const now=Math.floor(nowMs/1000);
+            const enc=value=>Buffer.from(JSON.stringify(value)).toString('base64url');
+            const base=enc({alg:'RS256',typ:'JWT'})+'.'+enc({iat:now-60,exp:now+540,iss:id});
+            return base+'.'+sign('RSA-SHA256',Buffer.from(base),key).toString('base64url');
+          }
+          async function request(method,path,bearer,body,status,stage){
+            const headers={'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'kbcs-native-notify-verify'};
+            if(bearer)headers.Authorization='Bearer '+bearer;
+            if(body!==null)headers['Content-Type']='application/json';
+            let response;
+            try{
+              response=await fetch('https://api.github.com'+path,{method,headers,redirect:'error',signal:AbortSignal.timeout(20000),
+                body:body===null?undefined:JSON.stringify(body)});
+            }catch{throw new SafeError('NOTIFIER_'+stage+'_NETWORK_UNKNOWN');}
+            if(response.status!==status){
+              try{await response.body?.cancel();}catch{}
+              throw new SafeError('NOTIFIER_'+stage+'_HTTP_'+response.status);
+            }
+            if(status===204)return null;
+            try{return await response.json();}catch{throw new SafeError('NOTIFIER_'+stage+'_RESPONSE_INVALID');}
+          }
+          try{
+            const event=JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH,'utf8'));
+            await notify({env:process.env,event,request,makeJwt,log:s=>console.log(s)});
+          }catch(error){
+            console.error(error instanceof SafeError?error.message:'NOTIFIER_INTERNAL_FAILED');
+            process.exitCode=1;
+          }
+          NODE
